@@ -23,6 +23,11 @@ from core.store import get_store_business_id
 from modules.sellers.models import Seller, CatalogDuplicateCandidate
 
 logger = logging.getLogger(__name__)
+
+
+def _rupees_to_paise(amount: float) -> int:
+    """Convert a rupee price/MRP input from the seller portal into integer paise."""
+    return int(round(float(amount) * 100))
 from modules.sellers.schemas import (
     CategoryApprovalItem,
     CategorySuggestion,
@@ -432,7 +437,10 @@ class SellerService:
     async def get_seller_product(self, seller_id: str, product_id: str) -> Dict[str, Any]:
         query = text("""
             SELECT 
-                p.id, p.name, p.slug, p.sku, p.brand, p.price, p.mrp, p.sale_price,
+                p.id, p.name, p.slug, p.sku, p.brand,
+                coalesce(sl.price, p.price) as price,
+                coalesce(sl.mrp, p.mrp) as mrp,
+                p.sale_price,
                 coalesce(sl.stock, i.on_hand, 0) as stock,
                 p.status, p.category_id, p.description, p.warranty_info, p.return_policy, p.specs,
                 c.name as category_name,
@@ -573,6 +581,36 @@ class SellerService:
             for r in rows
         ]
 
+    async def _ensure_seller_business(self, seller_id: str) -> None:
+        """Ensure the seller has a backing `businesses` row required by `seller_listings` FK."""
+        async with async_session_maker() as root_session:
+            biz_exists = (await root_session.execute(
+                text("SELECT id FROM businesses WHERE id = :sid"),
+                {"sid": seller_id},
+            )).scalar()
+            if biz_exists:
+                return
+            row = (await root_session.execute(
+                text("SELECT coalesce(business_name, name, 'Seller') AS sname, coalesce(email, 'admin@elektrix.in') AS semail FROM sellers WHERE id = :sid"),
+                {"sid": seller_id},
+            )).mappings().first()
+            s_name = row["sname"] if row else "Seller"
+            s_email = row["semail"] if row else "admin@elektrix.in"
+            await root_session.execute(
+                text("""
+                    INSERT INTO businesses (id, name, slug, is_active, is_seller, settings, contact_email)
+                    VALUES (:sid, :name, :slug, TRUE, TRUE, '{}'::json, :email)
+                    ON CONFLICT (id) DO NOTHING;
+                """),
+                {
+                    "sid": seller_id,
+                    "name": s_name,
+                    "slug": _slugify(s_name) + f"-{seller_id[:6]}",
+                    "email": s_email,
+                },
+            )
+            await root_session.commit()
+
     async def attach_seller_offer(self, seller_id: str, data: SellerAttachOffer, actor=None) -> Dict[str, Any]:
         import uuid
         from modules.audit.models import ActorType
@@ -592,29 +630,13 @@ class SellerService:
         if data.stock < 0:
             raise DomainException("Stock units cannot be negative", code="INVALID_STOCK", status_code=400)
 
-        price_paise = int(round(data.price * 100)) if data.price < 500000 else int(round(data.price))
-        mrp_paise = (int(round(data.mrp * 100)) if (data.mrp and data.mrp < 500000) else (int(round(data.mrp)) if data.mrp else price_paise))
+        price_paise = _rupees_to_paise(data.price)
+        mrp_paise = _rupees_to_paise(data.mrp) if data.mrp is not None else price_paise
 
         store_bid = await get_store_business_id(self.session)
         await self.session.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(store_bid)})
 
-        # Ensure seller exists in businesses table (foreign key constraint)
-        async with async_session_maker() as root_session:
-            biz_exists = (await root_session.execute(
-                text("SELECT id FROM businesses WHERE id = :sid"),
-                {"sid": seller_id}
-            )).scalar()
-            if not biz_exists:
-                s_name = (await root_session.execute(
-                    text("SELECT coalesce(business_name, name, 'Seller') FROM sellers WHERE id = :sid"),
-                    {"sid": seller_id}
-                )).scalar() or "Seller"
-                await root_session.execute(text("""
-                    INSERT INTO businesses (id, name, slug, is_active, is_seller)
-                    VALUES (:sid, :name, :slug, TRUE, TRUE)
-                    ON CONFLICT (id) DO NOTHING;
-                """), {"sid": seller_id, "name": s_name, "slug": _slugify(s_name) + f"-{seller_id[:6]}"})
-                await root_session.commit()
+        await self._ensure_seller_business(seller_id)
 
         # Get seller's current real rating & count
         s_row = (await self.session.execute(
@@ -707,8 +729,8 @@ class SellerService:
         if data.stock < 0:
             raise DomainException("Stock units cannot be negative", code="INVALID_STOCK", status_code=400)
 
-        price_paise = int(round(data.price * 100)) if data.price < 500000 else int(round(data.price))
-        mrp_paise = int(round(data.mrp * 100)) if (data.mrp and data.mrp < 500000) else (int(round(data.mrp)) if data.mrp else price_paise)
+        price_paise = _rupees_to_paise(data.price)
+        mrp_paise = _rupees_to_paise(data.mrp) if data.mrp is not None else price_paise
 
         # Every product lives in the shared store tenant, whoever adds it.
         store_bid = await get_store_business_id(self.session)
@@ -749,23 +771,7 @@ class SellerService:
                     ON CONFLICT (business_id, name) DO NOTHING;
                 """), {"id": str(uuid.uuid4()), "bid": store_bid, "name": brand_name, "slug": b_slug})
 
-        # Ensure seller exists in businesses table (required by seller_listings foreign key)
-        async with async_session_maker() as root_session:
-            biz_exists = (await root_session.execute(
-                text("SELECT id FROM businesses WHERE id = :sid"),
-                {"sid": seller_id}
-            )).scalar()
-            if not biz_exists:
-                s_name = (await root_session.execute(
-                    text("SELECT coalesce(business_name, name, 'Seller') FROM sellers WHERE id = :sid"),
-                    {"sid": seller_id}
-                )).scalar() or "Seller"
-                await root_session.execute(text("""
-                    INSERT INTO businesses (id, name, slug, is_active, is_seller)
-                    VALUES (:sid, :name, :slug, TRUE, TRUE)
-                    ON CONFLICT (id) DO NOTHING;
-                """), {"sid": seller_id, "name": s_name, "slug": _slugify(s_name) + f"-{seller_id[:6]}"})
-                await root_session.commit()
+        await self._ensure_seller_business(seller_id)
 
         pid = str(uuid.uuid4())
         slug = _slugify(prod_title) + f"-{pid[:6]}"
@@ -1039,13 +1045,30 @@ class SellerService:
         updates = []
         params: Dict[str, Any] = {"pid": product_id, "sid": seller_id}
 
-        p_paise = None
-        if data.price is not None:
-            p_paise = int(round(data.price * 100)) if data.price < 500000 else int(round(data.price))
+        if data.price is not None and data.price <= 0:
+            raise DomainException("Selling price must be greater than 0", code="INVALID_PRICE", status_code=400)
+        if data.stock is not None and data.stock < 0:
+            raise DomainException("Stock units cannot be negative", code="INVALID_STOCK", status_code=400)
+
+        p_paise = _rupees_to_paise(data.price) if data.price is not None else None
+        m_paise = _rupees_to_paise(data.mrp) if data.mrp is not None else None
+
+        eff_price = p_paise if p_paise is not None else (before_row["listing_price"] or before_row["price"])
+        eff_mrp = m_paise if m_paise is not None else (before_row["listing_mrp"] or before_row["mrp"])
+        if m_paise is not None and eff_price is not None and m_paise < eff_price:
+            raise DomainException(
+                "List Price / MRP cannot be lower than Selling Price",
+                code="INVALID_MRP",
+                status_code=400,
+            )
+        if p_paise is not None and eff_mrp is not None and eff_mrp < p_paise and m_paise is None:
+            # Auto-bump MRP to match selling price when seller raises price without editing MRP
+            m_paise = p_paise
+
+        if p_paise is not None:
             updates.append("price = :price")
             params["price"] = p_paise
-        if data.mrp is not None:
-            m_paise = int(round(data.mrp * 100)) if data.mrp < 500000 else int(round(data.mrp))
+        if m_paise is not None:
             updates.append("mrp = :mrp")
             params["mrp"] = m_paise
         for field in ("status", "category_id", "description", "warranty_info", "return_policy"):
@@ -1091,13 +1114,16 @@ class SellerService:
                 {"stock": data.stock, "pid": product_id, "sid": seller_id},
             )
 
-        if p_paise is not None:
+        if p_paise is not None or m_paise is not None:
             await self.session.execute(
                 text("""
-                    UPDATE seller_listings SET price = :price, updated_at = NOW()
+                    UPDATE seller_listings
+                    SET price = COALESCE(:price, price),
+                        mrp = COALESCE(:mrp, mrp),
+                        updated_at = NOW()
                     WHERE product_id = :pid AND seller_id = :sid
                 """),
-                {"price": p_paise, "pid": product_id, "sid": seller_id},
+                {"price": p_paise, "mrp": m_paise, "pid": product_id, "sid": seller_id},
             )
 
         # A listing-only seller's status choice toggles their own offer on the
@@ -1115,6 +1141,35 @@ class SellerService:
                     "sid": seller_id,
                 },
             )
+
+        # Keep master `products.price` and `products.mrp` aligned with the winning
+        # active seller offer so storefront listings, homepage catalogues, search,
+        # related products, and price filters all reflect seller changes immediately.
+        if p_paise is not None or m_paise is not None or data.stock is not None or data.status is not None:
+            winning_offer = (await self.session.execute(
+                text("""
+                    SELECT price, mrp FROM seller_listings
+                    WHERE product_id = :pid AND is_active = TRUE
+                    ORDER BY (stock > 0) DESC, price ASC, rating DESC
+                    LIMIT 1
+                """),
+                {"pid": product_id},
+            )).mappings().first()
+            if winning_offer:
+                await self.session.execute(
+                    text("""
+                        UPDATE products
+                        SET price = :wp,
+                            mrp = COALESCE(:wm, mrp),
+                            updated_at = NOW()
+                        WHERE id = :pid
+                    """),
+                    {
+                        "wp": int(winning_offer["price"]),
+                        "wm": int(winning_offer["mrp"]) if winning_offer["mrp"] is not None else None,
+                        "pid": product_id,
+                    },
+                )
 
         # Images are master-catalog media, gated above with the other fields.
         if data.images is not None and (is_author or is_staff):

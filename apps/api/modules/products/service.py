@@ -222,6 +222,29 @@ class ProductService:
 
         await self.sync_product_brand_facet(product.brand, product.category_id)
         await self.repository.update(product)
+
+        # Keep author's (or single-offer) seller_listing aligned when Admin edits price/MRP
+        if data.price is not None or "mrp" in provided:
+            from sqlalchemy import text
+            await self.session.execute(
+                text("""
+                    UPDATE seller_listings
+                    SET price = COALESCE(:p, price),
+                        mrp = COALESCE(:m, mrp),
+                        updated_at = NOW()
+                    WHERE product_id = :pid
+                      AND (
+                          seller_id = :sid
+                          OR (SELECT count(*) FROM seller_listings WHERE product_id = :pid) = 1
+                      )
+                """),
+                {
+                    "p": product.price if data.price is not None else None,
+                    "m": product.mrp if "mrp" in provided else None,
+                    "pid": str(product.id),
+                    "sid": str(product.seller_id or ""),
+                },
+            )
         after_state = {
             "name": product.name, "brand": product.brand, "price": product.price,
             "mrp": product.mrp, "sku": product.sku,

@@ -175,6 +175,28 @@ class CatalogService:
             out.setdefault(str(r["product_id"]), []).append(offer)
         return out
 
+    async def _apply_seller_offers(self, models: List[StoreProduct]) -> List[StoreProduct]:
+        """Overlay winning active seller offer price/MRP onto StoreProduct models."""
+        if not models:
+            return models
+        sellers_map = await self._load_sellers([m.id for m in models])
+        for m in models:
+            p_sellers = sellers_map.get(m.id, [])
+            m.sellers = p_sellers
+            if p_sellers:
+                best = next((s for s in p_sellers if s.in_stock), p_sellers[0])
+                m.seller_id = best.seller_id
+                m.seller_name = best.seller_name
+                m.seller_listing_id = best.id
+                m.seller_rating = best.rating
+                m.seller_delivery_days = best.estimated_delivery_days
+                m.effective_price = best.price
+                m.price = best.price
+                if best.mrp:
+                    m.mrp = best.mrp
+                    m.discount_percent = best.discount_percent
+        return models
+
     _BASE_SELECT = f"""
         SELECT p.id, p.name, p.slug, p.description, p.brand, p.return_policy, p.warranty_info, p.sku, p.price, p.mrp,
                p.sale_price, p.offer_name, p.status, p.featured, p.specs, p.tags, p.category_id,
@@ -268,26 +290,12 @@ class CatalogService:
         images = await self._load_images(ids)
         stocks = await self._load_stock(ids)
         variants = await self._load_variants(ids)
-        sellers_map = await self._load_sellers(ids)
         items = []
         for r in rows:
             m = self._product_row_to_model(r, images.get(r["id"], []), stocks.get(r["id"]))
             m.variants = [StoreVariant(**v) for v in variants.get(r["id"], [])]
-            p_sellers = sellers_map.get(m.id, [])
-            m.sellers = p_sellers
-            if p_sellers:
-                best = next((s for s in p_sellers if s.in_stock), p_sellers[0])
-                m.seller_id = best.seller_id
-                m.seller_name = best.seller_name
-                m.seller_listing_id = best.id
-                m.seller_rating = best.rating
-                m.seller_delivery_days = best.estimated_delivery_days
-                m.effective_price = best.price
-                m.price = best.price
-                if best.mrp:
-                    m.mrp = best.mrp
-                    m.discount_percent = best.discount_percent
             items.append(m)
+        await self._apply_seller_offers(items)
 
         return StoreProductList(
             items=items,
@@ -313,25 +321,10 @@ class CatalogService:
         images = await self._load_images([row["id"]])
         stock = (await self._load_stock([row["id"]])).get(row["id"])
         variants = await self._load_variants([row["id"]])
-        sellers_map = await self._load_sellers([row["id"]])
-        p_sellers = sellers_map.get(row["id"], [])
 
         m = self._product_row_to_model(row, images.get(row["id"], []), stock)
         m.variants = [StoreVariant(**v) for v in variants.get(row["id"], [])]
-        m.sellers = p_sellers
-
-        if p_sellers:
-            best = next((s for s in p_sellers if s.in_stock), p_sellers[0])
-            m.seller_id = best.seller_id
-            m.seller_name = best.seller_name
-            m.seller_listing_id = best.id
-            m.seller_rating = best.rating
-            m.seller_delivery_days = best.estimated_delivery_days
-            m.effective_price = best.price
-            m.price = best.price
-            if best.mrp:
-                m.mrp = best.mrp
-                m.discount_percent = best.discount_percent
+        await self._apply_seller_offers([m])
         return m
 
     async def related_products(self, product_id: str, limit: int = 8) -> List[StoreProduct]:
@@ -352,7 +345,8 @@ class CatalogService:
         ids = [r["id"] for r in rows]
         images = await self._load_images(ids)
         stocks = await self._load_stock(ids)
-        return [self._product_row_to_model(r, images.get(r["id"], []), stocks.get(r["id"])) for r in rows]
+        items = [self._product_row_to_model(r, images.get(r["id"], []), stocks.get(r["id"])) for r in rows]
+        return await self._apply_seller_offers(items)
 
     async def products_by_ids(self, ids: List[str]) -> List[StoreProduct]:
         if not ids:
@@ -590,10 +584,10 @@ class CatalogService:
         featured_ids = [r["id"] for r in featured_rows]
         images = await self._load_images(featured_ids)
         stocks = await self._load_stock(featured_ids)
-        featured = [
+        featured = await self._apply_seller_offers([
             self._product_row_to_model(r, images.get(r["id"], []), stocks.get(r["id"]))
             for r in featured_rows
-        ]
+        ])
 
         price_buckets = await self._price_buckets(store_id, cat_scope, {"bid": store_id, "cid": cat["id"]})
 
@@ -634,10 +628,10 @@ class CatalogService:
             cur_ids = [r["id"] for r in cur_rows]
             c_images = await self._load_images(cur_ids)
             c_stocks = await self._load_stock(cur_ids)
-            featured = [
+            featured = await self._apply_seller_offers([
                 self._product_row_to_model(r, c_images.get(r["id"], []), c_stocks.get(r["id"]))
                 for r in cur_rows
-            ]
+            ])
 
         return {
             "category": StoreCategory(
@@ -725,4 +719,5 @@ class CatalogService:
             m = self._product_row_to_model(r, images.get(r["id"], []), stocks.get(r["id"]))
             m.variants = [StoreVariant(**v) for v in variants.get(r["id"], [])]
             items.append(m)
+        await self._apply_seller_offers(items)
         return [i.model_dump() for i in items]

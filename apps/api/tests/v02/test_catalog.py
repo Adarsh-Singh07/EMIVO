@@ -126,3 +126,86 @@ def test_product_media_url_allowlist():
     ProductMediaCreate(media_url="https://pub-abc123.r2.dev/x.png")
     # Legacy rows keep serializing on the read path
     ProductMediaResponse(id="1", product_id="p", media_url="https://images.unsplash.com/legacy.jpg")
+
+
+async def test_seller_price_and_mrp_syncs_listing_and_storefront(client):
+    """Seller price/MRP updates (including >= ₹5,000 products and non-author
+    offers) must update seller_listings AND products AND surface immediately
+    across seller portal and storefront endpoints."""
+    import uuid
+    from sqlalchemy import text
+    from core.database import async_session_maker
+    from modules.sellers.schemas import SellerAttachOffer, SellerProductCreate, SellerProductUpdate
+    from modules.sellers.service import SellerService
+    from modules.storefront.catalog import CatalogService
+
+    suffix = uuid.uuid4().hex[:6]
+    s1_id = str(uuid.uuid4())
+    s2_id = str(uuid.uuid4())
+
+    async with async_session_maker() as s:
+        for sid, label in ((s1_id, "Alpha"), (s2_id, "Beta")):
+            await s.execute(text("""
+                INSERT INTO sellers (id, name, business_name, email, status)
+                VALUES (:id, :name, :bname, :email, 'ACTIVE')
+            """), {
+                "id": sid,
+                "name": f"{label} Owner",
+                "bname": f"{label} Electronics",
+                "email": f"{label.lower()}.{suffix}@vendor.in",
+            })
+        await s.commit()
+
+        svc = SellerService(s)
+        created = await svc.create_seller_product(s1_id, SellerProductCreate(
+            name=f"SyncTest Phone {suffix}",
+            brand="Vivo",
+            price=62999,
+            mrp=89999,
+            stock=10,
+            sku=f"SYNC-{suffix.upper()}",
+        ))
+        pid = created["id"]
+        slug = created["slug"]
+
+        # Author updates price & MRP -> updates both seller_listings and products
+        await svc.update_seller_product(s1_id, pid, SellerProductUpdate(
+            price=59999,
+            mrp=99999,
+            stock=12,
+        ))
+        detail = await svc.get_seller_product(s1_id, pid)
+        assert detail["price"] == 5999900
+        assert detail["mrp"] == 9999900
+
+        # Non-author attaches lower offer, then changes both price & MRP
+        await svc.attach_seller_offer(s2_id, SellerAttachOffer(
+            product_id=pid,
+            price=54999,
+            mrp=99999,
+            stock=5,
+        ))
+        await svc.update_seller_product(s2_id, pid, SellerProductUpdate(
+            price=51999,
+            mrp=94999,
+            stock=7,
+        ))
+        s2_detail = await svc.get_seller_product(s2_id, pid)
+        assert s2_detail["price"] == 5199900
+        assert s2_detail["mrp"] == 9499900
+
+        # Storefront get_products_by_ids (used by homepage catalogues) reflects winning offer
+        from core.store import get_store_business_id
+        bid = await get_store_business_id(s)
+        await s.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(bid)})
+        by_ids = await CatalogService(s).get_products_by_ids([pid])
+        assert len(by_ids) == 1
+        assert by_ids[0]["price"] == 5199900
+        assert by_ids[0]["mrp"] == 9499900
+
+    # Storefront public HTTP endpoint reflects winning offer immediately
+    r = await client.get(f"/api/v1/store/products/{slug}")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["price"] == 5199900
+    assert body["mrp"] == 9499900

@@ -44,8 +44,9 @@ const FEATURES = [
   { icon: RotateCcw, title: "Easy Replacement", desc: "On Damaged/Defective Delivery", href: "/refund" },
 ];
 
-// ISR: revalidate frequently so banner/catalogue changes reflect quickly.
-export const revalidate = 30;
+// Render live catalog prices & stock immediately without stale ISR caching.
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
 /**
  * V4: a festival banner may declare an optional display window

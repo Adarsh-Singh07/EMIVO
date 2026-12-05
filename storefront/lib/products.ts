@@ -716,7 +716,7 @@ export async function getRelatedProducts(idOrSlug: string, limit = 8): Promise<P
   try {
     const res = await serverFetch(
       `${API_BASE}/store/products/${encodeURIComponent(idOrSlug)}/related?limit=${limit}`,
-      { next: { revalidate: 300 } }
+      { cache: "no-store" }
     );
     if (res.ok) {
       const data = (await res.json()) as StoreProduct[];
@@ -774,7 +774,7 @@ export async function getCategoryPageServer(slug: string): Promise<StoreCategory
   try {
     const res = await serverFetch(
       `${API_BASE}/store/category-pages/${encodeURIComponent(slug)}`,
-      { next: { revalidate: 60 } }
+      { cache: "no-store" }
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -837,7 +837,7 @@ export async function fetchBankOffers(): Promise<BankOffer[]> {
 
 export async function fetchCatalogues(): Promise<any[]> {
   try {
-    const res = await serverFetch(`${API_BASE}/store/catalogues`, { next: { revalidate: 30 } });
+    const res = await serverFetch(`${API_BASE}/store/catalogues`, { cache: "no-store" });
     if (!res.ok) return [];
     const data = await res.json();
     return data.map((cat: any) => ({

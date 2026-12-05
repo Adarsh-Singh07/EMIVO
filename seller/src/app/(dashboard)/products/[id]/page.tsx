@@ -96,8 +96,8 @@ export default function EditProductPage() {
  setName(prod.name ||"");
  setBrand(prod.brand ||"");
  setSku(prod.sku ||"");
- setPrice((prod.price < 500000 ? prod.price / 100 : prod.price).toString());
- setMrp(prod.mrp ? (prod.mrp < 500000 ? prod.mrp / 100 : prod.mrp).toString() :"");
+ setPrice(paiseToRupees(prod.price).toString());
+ setMrp(prod.mrp ? paiseToRupees(prod.mrp).toString() :"");
  setStock(prod.stock.toString());
  setStatus(prod.status ||"ACTIVE");
  setDescription(prod.description ||"");
@@ -228,6 +228,11 @@ export default function EditProductPage() {
  const pNum = Number(price);
  if (!price || isNaN(pNum) || pNum <= 0) {
  toast.error("Please enter a valid selling price");
+ return;
+ }
+ const mNum = mrp ? Number(mrp) : undefined;
+ if (mNum !== undefined && (isNaN(mNum) || mNum < pNum)) {
+ toast.error("MRP cannot be lower than Selling Price");
  return;
  }
  const sNum = Number(stock);
