@@ -358,12 +358,115 @@ class AdminService:
                         "is_default": len(addrs_list) == 0,
                     })
 
+        profile_dict = dict(profile)
+        crm_row = (await self.session.execute(text(
+            "SELECT id, name, address, notes FROM customers WHERE lower(email) = lower(:e) LIMIT 1"
+        ), {"e": profile_dict.get("email", "")})).mappings().first()
+
+        # Resolve display name if users.first_name is still the OTP placeholder ("Customer")
+        from modules.users.profile_sync import is_placeholder_name, split_full_name
+        if is_placeholder_name(profile_dict.get("first_name"), profile_dict.get("last_name")):
+            candidate = ""
+            if crm_row and not is_placeholder_name(crm_row.get("name")):
+                candidate = str(crm_row.get("name") or "").strip()
+            if not candidate and addrs_list:
+                for addr_item in addrs_list:
+                    fn_cand = str(addr_item.get("full_name") or "").strip()
+                    if fn_cand and not is_placeholder_name(fn_cand):
+                        candidate = fn_cand
+                        break
+            if candidate:
+                fn, ln = split_full_name(candidate)
+                profile_dict["first_name"] = fn
+                profile_dict["last_name"] = ln
+
+        if crm_row:
+            profile_dict["crm"] = {
+                "customer_id": str(crm_row["id"]),
+                "name": crm_row["name"],
+                "address": crm_row["address"],
+                "notes": crm_row["notes"],
+            }
+
         return {
-            "profile": dict(profile),
+            "profile": profile_dict,
             "orders": [dict(o) for o in orders],
             "payments": [dict(x) for x in payments],
             "addresses": addrs_list,
         }
+
+    async def update_customer_account(
+        self,
+        user_id: str,
+        payload: "AdminCustomerUpdate",
+        *,
+        actor_user_id: Optional[str] = None,
+    ) -> dict:
+        """Full admin edit for any customer account (`users` + synced CRM `customers`)."""
+        from modules.users.models import User as _User
+        from modules.users.profile_sync import sync_customer_profile_from_contact
+        from modules.auth.service import AuthService
+
+        target = await self.session.get(_User, str(user_id))
+        if not target or target.deleted_at is not None:
+            raise DomainException("Customer account not found", code="NOT_FOUND", status_code=404)
+
+        full_name = payload.name
+        if full_name is None and (payload.first_name is not None or payload.last_name is not None):
+            fn = payload.first_name if payload.first_name is not None else (target.first_name or "")
+            ln = payload.last_name if payload.last_name is not None else (target.last_name or "")
+            full_name = f"{fn} {ln}".strip()
+
+        await sync_customer_profile_from_contact(
+            self.session,
+            target,
+            full_name=full_name,
+            email=str(payload.email) if payload.email is not None else None,
+            phone=payload.phone,
+            force=True,
+            restore_user_id=None,
+        )
+
+        # Apply direct password / is_active changes under target's RLS user context
+        await self.session.execute(
+            text("SELECT set_config('app.user_id', :uid, true)"),
+            {"uid": str(target.id)},
+        )
+        if payload.password:
+            pwd_hash = AuthService(self.session).get_password_hash(payload.password)
+            await self.session.execute(
+                text("UPDATE users SET password_hash = :ph, updated_at = now() WHERE id = :uid"),
+                {"ph": pwd_hash, "uid": str(target.id)},
+            )
+        if payload.is_active is not None:
+            await self.session.execute(
+                text("UPDATE users SET is_active = :ia, updated_at = now() WHERE id = :uid"),
+                {"ia": payload.is_active, "uid": str(target.id)},
+            )
+
+        if payload.address is not None or payload.notes is not None:
+            await self.session.execute(
+                text(
+                    "UPDATE customers SET "
+                    "address = COALESCE(:addr, address), "
+                    "notes = COALESCE(:notes, notes), "
+                    "updated_at = now() "
+                    "WHERE lower(email) = lower(:em)"
+                ),
+                {
+                    "addr": payload.address,
+                    "notes": payload.notes,
+                    "em": (target.email or "").strip().lower(),
+                },
+            )
+
+        if actor_user_id:
+            await self.session.execute(
+                text("SELECT set_config('app.user_id', :uid, true)"),
+                {"uid": str(actor_user_id)},
+            )
+        await self.session.commit()
+        return await self.customer_overview(str(target.id))
 
     async def list_users(self, q: Optional[str], page: int, page_size: int):
         filters = ""

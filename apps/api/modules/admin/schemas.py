@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class DashboardStats(BaseModel):
@@ -109,3 +109,16 @@ class AdminInviteRequest(BaseModel):
     first_name: str
     last_name: str
     password: str
+
+
+class AdminCustomerUpdate(BaseModel):
+    """Admin full customer edit: updates `users` + synced CRM `customers` row."""
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    first_name: Optional[str] = Field(None, max_length=100)
+    last_name: Optional[str] = Field(None, max_length=100)
+    email: Optional[EmailStr] = None
+    phone: Optional[str] = Field(None, max_length=20)
+    password: Optional[str] = Field(None, min_length=8, max_length=128)
+    address: Optional[str] = Field(None, max_length=1000)
+    notes: Optional[str] = Field(None, max_length=2000)
+    is_active: Optional[bool] = None

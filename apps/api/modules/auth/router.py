@@ -135,4 +135,8 @@ async def otp_verify(
         phone=data.phone,
         code=data.code,
         access_token=data.access_token,
+        first_name=data.first_name,
+        last_name=data.last_name,
+        contact_email=data.contact_email,
+        password=data.password,
     )

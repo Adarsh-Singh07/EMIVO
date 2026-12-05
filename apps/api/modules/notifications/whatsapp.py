@@ -205,11 +205,12 @@ class Msg91WhatsAppProvider:
                     follow_redirects=True,
                 )
             if resp.status_code >= 400:
-                logger.error("whatsapp send failed %s: %s", resp.status_code, resp.text[:200])
+                logger.error("whatsapp send failed %s: %s", resp.status_code, resp.text[:300])
                 return False
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-            if data.get("hasError") is True:
-                logger.error("whatsapp msg91 error: %s", data.get("errors"))
+            status_val = str(data.get("status", "")).strip().lower()
+            if data.get("hasError") is True or status_val in ("fail", "error", "failed"):
+                logger.error("whatsapp msg91 error: %s", resp.text[:300])
                 return False
             logger.info("whatsapp msg91 sent successfully: request_id=%s", data.get("request_id"))
             return True
@@ -252,11 +253,13 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
         return None
 
     from sqlalchemy import text
+    from modules.users.profile_sync import is_placeholder_name
 
     user_id = payload.get("user_id")
     order_id = payload.get("order_id")
     phone = payload.get("phone")
-    customer_name = payload.get("first_name") or payload.get("customer_name")
+    raw_name = str(payload.get("first_name") or payload.get("customer_name") or "").strip()
+    customer_name = "" if is_placeholder_name(raw_name) else raw_name
 
     # Stock alerts payload handling
     if event_type in ("product.back_in_stock", "stock_alert.subscribed"):
@@ -265,8 +268,8 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
                 text("SELECT first_name FROM users WHERE id = :uid"),
                 {"uid": str(user_id)},
             )).first()
-            if res:
-                customer_name = res[0]
+            if res and not is_placeholder_name(res[0]):
+                customer_name = str(res[0]).strip()
         customer_name = customer_name or "Valued Customer"
         if not phone:
             return None
@@ -280,7 +283,16 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
             },
         )
 
-    # 1. Lookup user phone & name if missing
+    # Check inline shipping_address first when name or phone is missing/placeholder
+    inline_sa = payload.get("shipping_address")
+    if isinstance(inline_sa, dict):
+        phone = phone or inline_sa.get("phone") or inline_sa.get("mobile")
+        if not customer_name:
+            cand = str(inline_sa.get("first_name") or inline_sa.get("full_name") or inline_sa.get("name") or "").strip()
+            if cand and not is_placeholder_name(cand):
+                customer_name = cand.split()[0]
+
+    # 1. Lookup user phone & non-placeholder name if missing
     if user_id and (not phone or not customer_name):
         res = (await session.execute(
             text("SELECT phone, first_name, last_name FROM users WHERE id = :uid"),
@@ -288,9 +300,10 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
         )).first()
         if res:
             phone = phone or res[0]
-            customer_name = customer_name or res[1] or res[2] or ""
+            if not customer_name and not is_placeholder_name(res[1], res[2]):
+                customer_name = str(res[1] or res[2] or "").strip()
 
-    # 2. Check order shipping_address if phone or name is still missing
+    # 2. Check order shipping_address if phone or real name is still missing
     if (not phone or not customer_name) and order_id:
         res = (await session.execute(
             text("SELECT shipping_address FROM orders WHERE id = :oid"),
@@ -300,7 +313,9 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
             addr = res[0]
             phone = phone or addr.get("phone") or addr.get("mobile")
             if not customer_name:
-                customer_name = addr.get("first_name") or (addr.get("name", "").split()[0] if addr.get("name") else "")
+                cand = str(addr.get("first_name") or addr.get("full_name") or addr.get("name") or "").strip()
+                if cand and not is_placeholder_name(cand):
+                    customer_name = cand.split()[0]
 
     if not phone:
         return None
@@ -308,6 +323,8 @@ async def maybe_send_order_whatsapp(session, event_type: str, payload: dict) -> 
     customer_name = customer_name or "Valued Customer"
     order_number = payload.get("order_number") or ""
     tracking_number = payload.get("tracking_number") or ""
+    if not tracking_number and event_type in ("order.shipped", "order.out_for_delivery"):
+        tracking_number = order_number or "Dispatched"
     amount_paise = payload.get("amount") or payload.get("total")
     if (amount_paise is None or amount_paise == 0) and order_id:
         res = (await session.execute(

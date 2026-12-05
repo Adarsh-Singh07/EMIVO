@@ -97,6 +97,19 @@ class OtpVerifyIn(BaseModel):
     )
     code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
     access_token: Optional[str] = None
+    # Optional profile fields captured when a new customer creates an account
+    # via Mobile OTP (keeps email/password sign-in working from day one).
+    first_name: Optional[str] = Field(None, max_length=100)
+    last_name: Optional[str] = Field(None, max_length=100)
+    contact_email: Optional[EmailStr] = None
+    password: Optional[str] = Field(None, min_length=8)
+
+    @field_validator("password")
+    @classmethod
+    def validate_optional_password(cls, v):
+        if v is None or v == "":
+            return None
+        return validate_password_strength(v)
 
     @model_validator(mode="after")
     def exactly_one_identifier(self):

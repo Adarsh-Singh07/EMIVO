@@ -77,7 +77,7 @@ export default function CustomerDetailPage() {
  // Edit state (CRM record only — exists when the legacy customers row does)
  const [isEditing, setIsEditing] = useState(false);
  const [saving, setSaving] = useState(false);
- const [formData, setFormData] = useState({ name:"", email:"", phone:"", address:"", notes:"" });
+ const [formData, setFormData] = useState({ name:"", email:"", phone:"", password:"", address:"", notes:"" });
 
  const load = useCallback(async () => {
  if (!id) return;
@@ -101,12 +101,15 @@ export default function CustomerDetailPage() {
  suspended: profile.suspended,
  created_at: profile.created_at,
  });
- setFormData({ name, email: profile.email, phone: profile.phone ||"", address:"", notes:"" });
- // Keep the CRM address/notes editable when the legacy record exists
- if (data.profile && (data.profile as unknown as { crm?: { address?: string; notes?: string } }).crm) {
- const crm = (data.profile as unknown as { crm: { address?: string; notes?: string } }).crm;
- setFormData((f) => ({ ...f, address: crm.address ||"", notes: crm.notes ||"" }));
- }
+ const crm = (data.profile as unknown as { crm?: { customer_id?: string; address?: string; notes?: string } }).crm;
+ setFormData({
+ name,
+ email: profile.email,
+ phone: profile.phone ||"",
+ password:"",
+ address: crm?.address ||"",
+ notes: crm?.notes ||"",
+ });
  } catch (err) {
  if (err instanceof ApiError && err.status === 404) {
  router.push("/customers");
@@ -125,15 +128,17 @@ export default function CustomerDetailPage() {
  if (!id) return;
  setSaving(true);
  try {
- // CRM notes/address live on the legacy customers record (if any)
- const updated = await apiClient.put<Customer>(`/customers/${id}`, {
+ const payload: Record<string, unknown> = {
  name: formData.name.trim(),
  email: formData.email.trim(),
  phone: formData.phone.trim() || null,
  address: formData.address.trim() || null,
  notes: formData.notes.trim() || null,
- });
- setCustomer((c) => (c ? { ...c, ...updated } : updated));
+ };
+ if (formData.password.trim()) {
+ payload.password = formData.password;
+ }
+ await apiClient.patch<Overview>(`/admin/customers/${id}`, payload);
  setIsEditing(false);
  toast.success("Customer details updated successfully");
  await load();
@@ -216,6 +221,17 @@ export default function CustomerDetailPage() {
  <div>
  <label className={labelCls}>Phone</label>
  <input type="text" className={inputCls} value={formData.phone} onChange={(e) => setFormData({ ...formData, phone: e.target.value })} />
+ </div>
+ <div>
+ <label className={labelCls}>New Password (optional)</label>
+ <input
+ type="password"
+ minLength={8}
+ placeholder="Leave blank to keep existing"
+ className={inputCls}
+ value={formData.password}
+ onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+ />
  </div>
  <div className="sm:col-span-2">
  <label className={labelCls}>Address (CRM note)</label>

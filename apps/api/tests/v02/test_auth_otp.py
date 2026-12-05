@@ -160,3 +160,63 @@ async def test_otp_validation(client):
     assert r.status_code == 422
     r = await client.post("/api/v1/auth/otp/verify", json={"email": "a@example.com", "code": "12ab56"})
     assert r.status_code == 422
+
+
+async def test_otp_new_phone_saves_profile_and_password(client):
+    from conftest import admin_login, seed_phone_otp
+
+    suffix = uuid.uuid4().hex[:6]
+    phone = f"98767{int(suffix, 16) % 100000:05d}"
+    real_email = f"puja.{suffix}@example.com"
+    pw = "Strong!Pass99"
+    code = "424242"
+
+    # Existing email conflict -> 409 EMAIL_TAKEN
+    taken = await register_and_login(client, 881010)
+    await seed_phone_otp(phone, code)
+    r = await client.post("/api/v1/auth/otp/verify", json={
+        "phone": phone,
+        "code": code,
+        "first_name": "Puja",
+        "last_name": "Kumari",
+        "contact_email": taken["email"],
+        "password": pw,
+    })
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "EMAIL_TAKEN"
+
+    # Fresh contact_email + name + password -> provisions full account
+    await seed_phone_otp(phone, code)
+    r = await client.post("/api/v1/auth/otp/verify", json={
+        "phone": phone,
+        "code": code,
+        "first_name": "Puja",
+        "last_name": "Kumari",
+        "contact_email": real_email,
+        "password": pw,
+    })
+    assert r.status_code == 200, r.text
+    tokens = r.json()
+
+    me_res = await client.get("/api/v1/users/me", headers={
+        "Authorization": f"Bearer {tokens['access_token']}"
+    })
+    assert me_res.status_code == 200, me_res.text
+    me = me_res.json()
+    assert me["first_name"] == "Puja"
+    assert me["last_name"] == "Kumari"
+    assert me["email"] == real_email
+
+    # User can subsequently sign in with email + password
+    login_res = await client.post("/api/v1/auth/login", json={
+        "email": real_email,
+        "password": pw,
+    })
+    assert login_res.status_code == 200, login_res.text
+
+    # Admin customer registry reflects real name & email
+    staff = await admin_login(client)
+    cust_res = await client.get(f"/api/v1/customers/{me['id']}", headers=staff)
+    assert cust_res.status_code == 200, cust_res.text
+    assert cust_res.json()["name"] == "Puja Kumari"
+    assert cust_res.json()["email"] == real_email

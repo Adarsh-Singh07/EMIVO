@@ -24,7 +24,18 @@ router = APIRouter(prefix="/api/v1/customers", tags=["customers"])
 _USER_SELECT = text('''
     SELECT u.id, u.email, u.first_name, u.last_name, u.phone,
            u.is_active, u.suspended, u.created_at,
-           c.id AS customer_id, c.address, c.notes
+           c.id AS customer_id, c.name AS crm_name, c.address, c.notes,
+           COALESCE(
+               (SELECT NULLIF(btrim(a.full_name), '')
+                FROM addresses a
+                WHERE a.user_id = u.id AND btrim(a.full_name) != ''
+                ORDER BY a.is_default DESC, a.created_at DESC LIMIT 1),
+               (SELECT NULLIF(btrim(o.shipping_address->>'full_name'), '')
+                FROM orders o
+                WHERE o.user_id = u.id AND o.deleted_at IS NULL
+                  AND COALESCE(btrim(o.shipping_address->>'full_name'), '') != ''
+                ORDER BY o.created_at DESC LIMIT 1)
+           ) AS fallback_name
     FROM users u
     LEFT JOIN customers c ON lower(c.email) = lower(u.email)
     WHERE u.deleted_at IS NULL
@@ -33,16 +44,25 @@ _USER_SELECT = text('''
 _SEARCH_FILTER = text(''' AND (
         lower(u.email) LIKE :q
         OR lower(coalesce(u.first_name, '') || ' ' || coalesce(u.last_name, '')) LIKE :q
+        OR lower(coalesce(c.name, '')) LIKE :q
         OR coalesce(u.phone, '') LIKE :q
     )''')
 
 
 def _row_to_item(row) -> dict:
+    raw_name = f"{row.first_name or ''} {row.last_name or ''}".strip()
+    is_placeholder = raw_name.lower() in ("", "customer", "guest")
+    crm_name = (getattr(row, "crm_name", None) or "").strip()
+    if is_placeholder:
+        if crm_name and crm_name.lower() not in ("customer", "guest"):
+            raw_name = crm_name
+        elif getattr(row, "fallback_name", None):
+            raw_name = str(row.fallback_name).strip()
     return {
         "id": row.id,  # user id — stable key for the detail page
         "customer_id": row.customer_id,
         "business_id": None,
-        "name": f"{row.first_name or ''} {row.last_name or ''}".strip() or row.email,
+        "name": raw_name or row.email,
         "email": row.email,
         "phone": row.phone,
         "address": row.address,
@@ -83,9 +103,12 @@ async def list_customers(
     params: dict = {"q": q, "limit": page_size, "offset": (page - 1) * page_size}
 
     count_sql = text(
-        "SELECT COUNT(*) FROM users u WHERE u.deleted_at IS NULL"
+        "SELECT COUNT(*) FROM users u "
+        "LEFT JOIN customers c ON lower(c.email) = lower(u.email) "
+        "WHERE u.deleted_at IS NULL"
         + (" AND (lower(u.email) LIKE :q"
            " OR lower(coalesce(u.first_name, '') || ' ' || coalesce(u.last_name, '')) LIKE :q"
+           " OR lower(coalesce(c.name, '')) LIKE :q"
            " OR coalesce(u.phone, '') LIKE :q)" if (search or "").strip() else "")
     )
     total = (await session.execute(count_sql, {"q": q} if (search or "").strip() else {})).scalar() or 0
@@ -150,13 +173,18 @@ async def update_customer(
     if row is None:
         return await service.update_customer(customer_id, payload)
 
-    # Email is the identity key between users and the CRM table — refuse
-    # edits that would break the join.
+    # Email is the identity key between users and the CRM table — keep real
+    # emails immutable via this legacy endpoint, while allowing synthetic
+    # phone-OTP placeholder emails (@users.elektrix.in) to be replaced.
+    from modules.users.models import User as _User
+    from modules.users.profile_sync import is_synthetic_email, sync_customer_profile_from_contact
+
     if payload.email is not None and payload.email.strip().lower() != row.email.lower():
-        raise DomainException(
-            "Customer email cannot be changed here — it is the account's login identity.",
-            code="EMAIL_IMMUTABLE", status_code=422,
-        )
+        if not is_synthetic_email(row.email):
+            raise DomainException(
+                "Customer email cannot be changed here — it is the account's login identity.",
+                code="EMAIL_IMMUTABLE", status_code=422,
+            )
 
     business_id = (
         await session.execute(
@@ -166,17 +194,31 @@ async def update_customer(
     if not business_id:
         raise DomainException("No business context found.", code="FORBIDDEN", status_code=403)
 
+    target_user = await session.get(_User, str(customer_id))
+    if target_user is not None:
+        await sync_customer_profile_from_contact(
+            session,
+            target_user,
+            full_name=payload.name,
+            email=payload.email,
+            phone=payload.phone,
+            force=True,
+            restore_user_id=str(current_user.id),
+        )
+
+    effective_email = (target_user.email if target_user else row.email)
     name = payload.name if payload.name is not None else (
-        f"{row.first_name or ''} {row.last_name or ''}".strip() or row.email
+        f"{target_user.first_name or ''} {target_user.last_name or ''}".strip()
+        if target_user else f"{row.first_name or ''} {row.last_name or ''}".strip() or row.email
     )
-    phone = payload.phone if payload.phone is not None else row.phone
+    phone = (target_user.phone if target_user else row.phone)
     address = payload.address if payload.address is not None else row.address
     notes = payload.notes if payload.notes is not None else row.notes
 
     crm_id = (
         await session.execute(
             text("SELECT id FROM customers WHERE lower(email) = lower(:e) LIMIT 1"),
-            {"e": row.email},
+            {"e": effective_email},
         )
     ).scalar()
 
@@ -196,7 +238,7 @@ async def update_customer(
             ),
             {
                 "id": str(uuid.uuid4()), "bid": business_id, "n": name,
-                "e": row.email, "p": phone, "a": address, "no": notes,
+                "e": effective_email, "p": phone, "a": address, "no": notes,
             },
         )
     await session.commit()

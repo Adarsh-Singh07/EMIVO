@@ -437,6 +437,33 @@ class OrderService:
         order_number = await self._generate_order_number()
         shipping_address = await self._resolve_checkout_address(data, current_user)
 
+        checkout_email = (
+            data.customer_email
+            or (data.shipping_address.email if data.shipping_address else None)
+            or None
+        )
+        from modules.users.profile_sync import sync_customer_profile_from_contact, is_synthetic_email
+        await sync_customer_profile_from_contact(
+            self.session,
+            current_user,
+            full_name=shipping_address.get("full_name"),
+            email=str(checkout_email) if checkout_email else None,
+            phone=shipping_address.get("phone"),
+        )
+        # Re-bind business_id in case tenant setting needs restoring, and record
+        # the buyer's real email on the order shipping snapshot too.
+        await self.session.execute(
+            text("SELECT set_config('app.business_id', :bid, true)"),
+            {"bid": str(business_id)},
+        )
+        effective_order_email = (
+            str(checkout_email).strip().lower()
+            if checkout_email
+            else (current_user.email if not is_synthetic_email(current_user.email) else None)
+        )
+        if effective_order_email:
+            shipping_address["email"] = effective_order_email
+
         order = Order(
             user_id=str(current_user.id),
             customer_id=None,

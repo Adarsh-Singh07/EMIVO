@@ -21,6 +21,19 @@ class AddressService:
         )
         return list(res.scalars().all())
 
+    async def _sync_owner_profile(self, user_id: str, full_name: str, phone: str) -> None:
+        from modules.users.models import User
+        from modules.users.profile_sync import sync_customer_profile_from_contact
+
+        owner = await self.session.get(User, str(user_id))
+        if owner is not None:
+            await sync_customer_profile_from_contact(
+                self.session,
+                owner,
+                full_name=full_name,
+                phone=phone,
+            )
+
     async def create_address(self, user_id: str, data: AddressCreate) -> Address:
         # First address becomes the default automatically
         existing = await self.list_addresses(user_id)
@@ -34,6 +47,8 @@ class AddressService:
         fields["is_default"] = make_default
         address = Address(user_id=user_id, **fields)
         self.session.add(address)
+        await self.session.flush()
+        await self._sync_owner_profile(user_id, address.full_name, address.phone)
         await self.session.commit()
         await self.session.refresh(address)
         return address
@@ -56,6 +71,8 @@ class AddressService:
             )
         for field, value in changes.items():
             setattr(addr, field, value)
+        await self.session.flush()
+        await self._sync_owner_profile(user_id, addr.full_name, addr.phone)
         await self.session.commit()
         await self.session.refresh(addr)
         return addr

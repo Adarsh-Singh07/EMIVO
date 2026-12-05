@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 from modules.orders.models import OrderStatus
 
@@ -104,6 +104,7 @@ class PaginatedOrdersResponse(BaseModel):
 class CheckoutAddress(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=120)
     phone: str = Field(..., pattern=r"^[0-9]{10}$", description="10-digit Indian mobile")
+    email: Optional[EmailStr] = None
     line1: str = Field(..., min_length=5, max_length=255)
     line2: Optional[str] = Field(None, max_length=255)
     city: str = Field(..., min_length=2, max_length=120)
@@ -132,6 +133,7 @@ class CheckoutRequest(BaseModel):
     )
     address_id: Optional[str] = Field(None, min_length=36, max_length=36)
     shipping_address: Optional[CheckoutAddress] = None
+    customer_email: Optional[EmailStr] = None
     coupon_code: Optional[str] = Field(None, max_length=50)
     payment_method: str = Field(..., pattern="^(COD|ONLINE)$")
     notes: Optional[str] = Field(None, max_length=1000)

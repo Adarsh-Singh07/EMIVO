@@ -104,10 +104,20 @@ class NotificationService:
 
         # 1. Email
         if event_type in TEMPLATES:
-            email = payload.get("email")
-            if not email and user_id:
-                email = await self._user_email(str(user_id))
-            if email:
+            from modules.users.profile_sync import is_placeholder_name, is_synthetic_email, split_full_name
+
+            render_payload = dict(payload)
+            email = await self._resolve_deliverable_email(render_payload, user_id)
+            if is_placeholder_name(render_payload.get("first_name")):
+                sa = render_payload.get("shipping_address")
+                full = sa.get("full_name") if isinstance(sa, dict) else ""
+                if not full and render_payload.get("order_id"):
+                    full = await self._order_shipping_name(str(render_payload["order_id"]))
+                if full and not is_placeholder_name(full):
+                    fn, _ = split_full_name(full)
+                    render_payload["first_name"] = fn
+
+            if email and not is_synthetic_email(email) and not email.lower().endswith("@deleted.elektrix.invalid"):
                 # Sender routing: support-desk mail goes out as support@,
                 # internal staff digests as admin@, everything else (OTP,
                 # order/payment events, cart reminders) as no-reply@ with
@@ -127,10 +137,14 @@ class NotificationService:
                     from_address, reply_to = ALIAS_ADMIN, None
                 else:
                     from_address, reply_to = ALIAS_TRANSACTIONAL, REPLY_TO_SUPPORT
-                subject, html = TEMPLATES[event_type](payload, settings.storefront_url)
-                await self.email_provider.send_email(
+                subject, html = TEMPLATES[event_type](render_payload, settings.storefront_url)
+                delivered = await self.email_provider.send_email(
                     email, subject, html, from_address=from_address, reply_to=reply_to
                 )
+                if not delivered:
+                    raise RuntimeError(f"Email delivery failed for {event_type} to {email}")
+            elif email:
+                logger.info("email skipped for %s: synthetic/non-deliverable address %s", event_type, email)
 
         # 2. WhatsApp (optional, env-gated; order, payment, and stock alerts)
         if (
@@ -191,6 +205,46 @@ class NotificationService:
             text("SELECT email FROM users WHERE id = :uid"), {"uid": user_id}
         )
         return res.scalar()
+
+    async def _order_shipping_name(self, order_id: str) -> Optional[str]:
+        res = await self.session.execute(
+            text("SELECT shipping_address->>'full_name' FROM orders WHERE id = :oid"),
+            {"oid": order_id},
+        )
+        return res.scalar()
+
+    async def _resolve_deliverable_email(self, payload: dict, user_id: Any) -> Optional[str]:
+        from modules.users.profile_sync import is_synthetic_email
+
+        def _usable(val: Any) -> Optional[str]:
+            s = str(val or "").strip()
+            if not s or is_synthetic_email(s) or s.lower().endswith("@deleted.elektrix.invalid"):
+                return None
+            return s
+
+        direct = _usable(payload.get("email"))
+        if direct:
+            return direct
+        sa = payload.get("shipping_address")
+        if isinstance(sa, dict):
+            sa_email = _usable(sa.get("email"))
+            if sa_email:
+                return sa_email
+        if user_id:
+            u_email = _usable(await self._user_email(str(user_id)))
+            if u_email:
+                return u_email
+        if payload.get("order_id"):
+            o_email = _usable((await self.session.execute(
+                text("SELECT shipping_address->>'email' FROM orders WHERE id = :oid"),
+                {"oid": str(payload["order_id"])},
+            )).scalar())
+            if o_email:
+                return o_email
+        fallback = str(payload.get("email") or "").strip()
+        if not fallback and user_id:
+            fallback = str((await self._user_email(str(user_id))) or "").strip()
+        return fallback or None
 
     # ------------------------------------------------------------------ #
     # Customer notification center (API)                                   #

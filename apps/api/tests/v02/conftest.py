@@ -16,6 +16,31 @@ import pytest_asyncio
 
 sys.path.insert(0, "/app/apps/api")
 
+# Refuse to run pytest against a live/cloud Supabase DB unless explicitly overridden.
+_db_url_check = (os.environ.get("DATABASE_URL") or os.environ.get("SYNC_DATABASE_URL") or "").lower()
+if (
+    not _db_url_check
+    or "supabase.co" in _db_url_check
+    or "supabase.com" in _db_url_check
+) and os.environ.get("ELEKTRIX_ALLOW_UNSAFE_TEST_DB") != "1":
+    # Wait: bare pytest without scripts/run_backend_tests.sh would load ../../.env -> Supabase prod!
+    if "pytest" in sys.modules and os.environ.get("ENV_NAME", "").lower() not in ("test", "pytest"):
+        # Check whether ../../.env would resolve to Supabase before importing main/settings.
+        from pathlib import Path as _Path
+        _env_file = _Path(__file__).resolve().parents[4] / ".env"
+        if not _db_url_check and _env_file.exists():
+            _raw_env = _env_file.read_text(encoding="utf-8", errors="ignore").lower()
+            if "supabase.co" in _raw_env or "supabase.com" in _raw_env:
+                raise RuntimeError(
+                    "Refusing to run pytest against .env Supabase DB. "
+                    "Use scripts/run_backend_tests.sh (scratch Docker Postgres) or set DATABASE_URL."
+                )
+        elif "supabase.co" in _db_url_check or "supabase.com" in _db_url_check:
+            raise RuntimeError(
+                "Refusing to run pytest against Supabase DB. "
+                "Use scripts/run_backend_tests.sh (scratch Docker Postgres)."
+            )
+
 from main import app as fastapi_app  # noqa: E402
 
 # The registration email-OTP gate is ON by default in production. The rest of
@@ -113,3 +138,17 @@ ADDRESS = {
     "state": "Karnataka",
     "pincode": "560001",
 }
+
+
+async def seed_phone_otp(phone: str, code: str) -> None:
+    import hashlib
+    from core.redis import get_redis_client
+    from modules.auth.service import AuthService
+
+    r = get_redis_client()
+    norm = AuthService._normalize_phone(phone)
+    ident_hash = AuthService._identifier_hash(norm)
+    await r.hset(
+        f"auth:otp:{ident_hash}",
+        mapping={"c": hashlib.sha256(code.encode()).hexdigest(), "n": "0"},
+    )

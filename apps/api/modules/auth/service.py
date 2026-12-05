@@ -639,6 +639,10 @@ class AuthService:
         phone: str | None = None,
         code: str = "",
         access_token: str | None = None,
+        first_name: str | None = None,
+        last_name: str | None = None,
+        contact_email: str | None = None,
+        password: str | None = None,
     ) -> TokenResponse:
         """Exchange a valid one-time code for tokens. Supports MSG91 SendOTP
         widget tokens (verified with MSG91 API) with seamless fallback to
@@ -727,13 +731,35 @@ class AuthService:
             # Auto-provision verified customer account on successful OTP verification
             digits = re.sub(r"\D", "", phone or "")
             digits_10 = digits[-10:] if len(digits) >= 10 else digits
-            user_email = (email or f"{digits_10}@users.elektrix.in").strip().lower()
+            requested_email = (email or contact_email or "").strip().lower()
+            if requested_email:
+                taken = (
+                    await self.session.execute(
+                        text("SELECT id FROM users WHERE lower(email) = lower(:e) LIMIT 1"),
+                        {"e": requested_email},
+                    )
+                ).scalar()
+                if taken:
+                    raise DomainException(
+                        "An account with this email already exists. Please sign in with that email.",
+                        code="EMAIL_TAKEN",
+                        status_code=409,
+                    )
+            user_email = requested_email or f"{digits_10}@users.elektrix.in"
             norm_phone = self._normalize_phone(phone or "") if phone else None
+            clean_first = (first_name or "").strip()[:100]
+            clean_last = (last_name or "").strip()[:100]
+            if not clean_first and not clean_last:
+                clean_first = "Customer"
+            elif clean_first and not clean_last and " " in clean_first:
+                from modules.users.profile_sync import split_full_name
+                clean_first, clean_last = split_full_name(clean_first)
+            raw_pwd = password if (password and password.strip()) else secrets.token_urlsafe(32)
             user = User(
                 email=user_email,
-                password_hash=self.get_password_hash(secrets.token_urlsafe(32)),
-                first_name="Customer",
-                last_name="",
+                password_hash=self.get_password_hash(raw_pwd),
+                first_name=clean_first,
+                last_name=clean_last,
                 phone=norm_phone,
                 is_active=True,
                 is_email_verified=bool(email),
@@ -745,16 +771,37 @@ class AuthService:
             import uuid
             business_id = await get_store_business_id(self.session)
             await self.session.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(business_id)})
+            crm_name = f"{clean_first} {clean_last}".strip() or "Customer"
             await self.session.execute(text("""
-                INSERT INTO customers (id, business_id, name, email)
-                VALUES (:id, :bid, :name, :email)
-                ON CONFLICT (business_id, email) DO NOTHING
+                INSERT INTO customers (id, business_id, name, email, phone)
+                VALUES (:id, :bid, :name, :email, :phone)
+                ON CONFLICT (business_id, email) DO UPDATE
+                SET name = CASE WHEN lower(btrim(customers.name)) IN ('', 'customer', 'guest') THEN EXCLUDED.name ELSE customers.name END,
+                    phone = COALESCE(customers.phone, EXCLUDED.phone)
             """), {
                 "id": str(uuid.uuid4()),
                 "bid": business_id,
-                "name": "Customer",
+                "name": crm_name,
                 "email": user_email,
+                "phone": norm_phone,
             })
+            await self.session.commit()
+            await self.session.refresh(user)
+        elif any(v and str(v).strip() for v in (first_name, last_name, contact_email, password)):
+            from modules.users.profile_sync import sync_customer_profile_from_contact
+            full_supplied = " ".join(p for p in ((first_name or "").strip(), (last_name or "").strip()) if p)
+            await sync_customer_profile_from_contact(
+                self.session,
+                user,
+                full_name=full_supplied or None,
+                email=contact_email,
+            )
+            if password and password.strip():
+                await self.session.execute(
+                    text("SELECT set_config('app.user_id', :uid, true)"),
+                    {"uid": str(user.id)},
+                )
+                user.password_hash = self.get_password_hash(password)
             await self.session.commit()
             await self.session.refresh(user)
 

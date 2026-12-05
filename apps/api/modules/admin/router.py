@@ -3,16 +3,17 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.dependencies import require_staff, require_roles, set_db_context
+from core.dependencies import get_current_user, require_staff, require_roles, set_db_context
 from modules.admin.schemas import (
     AdminUserList,
     DashboardStats,
     StoreSettingsResponse,
     StoreSettingsUpdate,
     AdminInviteRequest,
+    AdminCustomerUpdate,
 )
 from modules.admin.service import AdminService
-from modules.users.models import RoleType
+from modules.users.models import RoleType, User
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -90,6 +91,21 @@ async def delete_user(user_id: str, service: AdminService = Depends(_service)):
 async def customer_overview(user_id: str, service: AdminService = Depends(_service)):
     """Live 360 view: profile + orders + payments + addresses for one user."""
     return await service.customer_overview(user_id)
+
+
+@router.patch("/customers/{user_id}", dependencies=[Depends(require_staff)])
+async def update_customer_account(
+    user_id: str,
+    payload: AdminCustomerUpdate,
+    service: AdminService = Depends(_service),
+    current_user: User = Depends(get_current_user),
+):
+    """Full staff edit of a customer's account (`users` + CRM `customers`)."""
+    return await service.update_customer_account(
+        user_id,
+        payload,
+        actor_user_id=str(current_user.id),
+    )
 
 
 @router.post("/users/invite", response_model=dict, dependencies=_OWNER_ONLY)

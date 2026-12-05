@@ -615,7 +615,9 @@ class PaymentService:
             if reserved_ok:
                 await self.inventory.commit_for_order(order)
 
-            # Fetch user info for the confirmation email
+            # Fetch user info for the confirmation email, falling back to shipping_address if needed
+            from modules.users.profile_sync import is_placeholder_name, is_synthetic_email, split_full_name
+
             res = await self.db.execute(
                 text("SELECT email, first_name FROM users WHERE id = :uid"),
                 {"uid": str(order.user_id)},
@@ -623,6 +625,11 @@ class PaymentService:
             user_row = res.mappings().first()
             user_email = user_row["email"] if user_row else None
             user_first_name = user_row["first_name"] if user_row else None
+            sa = order.shipping_address if isinstance(order.shipping_address, dict) else {}
+            if is_synthetic_email(user_email) and sa.get("email") and not is_synthetic_email(sa.get("email")):
+                user_email = str(sa["email"]).strip().lower()
+            if is_placeholder_name(user_first_name) and sa.get("full_name") and not is_placeholder_name(sa.get("full_name")):
+                user_first_name, _ = split_full_name(str(sa["full_name"]))
 
             # Payment email FIRST, then the order-confirmation email: the outbox
             # worker dispatches in event order, so payment.captured is emitted

@@ -80,3 +80,99 @@ async def test_get_and_crm_upsert_by_user_id(client):
     })
     assert r.status_code == 422
     assert r.json()["code"] == "EMAIL_IMMUTABLE"
+
+
+async def test_checkout_backfills_placeholder_phone_user_and_admin_edit(client):
+    import uuid
+    from conftest import get_store_products, add_to_cart, seed_phone_otp
+
+    staff = await _staff_headers(client)
+    suffix = uuid.uuid4().hex[:6]
+    phone = f"98768{int(suffix, 16) % 100000:05d}"
+    code = "515151"
+
+    # Legacy-style phone-OTP login with no profile fields creates "Customer" + synthetic email
+    await seed_phone_otp(phone, code)
+    r = await client.post("/api/v1/auth/otp/verify", json={"phone": phone, "code": code})
+    assert r.status_code == 200, r.text
+    user_headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    me_before = (await client.get("/api/v1/users/me", headers=user_headers)).json()
+    uid = me_before["id"]
+    assert me_before["first_name"] == "Customer"
+    assert me_before["email"].endswith("@users.elektrix.in")
+
+    # Place an order with real name & checkout email
+    catalog = await get_store_products(client, in_stock="true", page_size=5)
+    product_id = catalog["items"][0]["id"]
+    await add_to_cart(client, {"headers": user_headers}, product_id, qty=1)
+
+    checkout_email = f"checkout.{suffix}@example.com"
+    co = await client.post("/api/v1/orders/checkout", headers=user_headers, json={
+        "shipping_address": {
+            "full_name": "Puja Kumari",
+            "phone": phone,
+            "line1": "BC Road, Near Post Office",
+            "city": "Patna",
+            "state": "Bihar",
+            "pincode": "800001",
+            "email": checkout_email,
+        },
+        "customer_email": checkout_email,
+        "payment_method": "COD",
+    })
+    assert co.status_code == 201, co.text
+    order = co.json()["order"]
+    assert order["shipping_address"]["email"] == checkout_email
+
+    # User identity, registry list, and admin overview now show real name & email
+    me_after = (await client.get("/api/v1/users/me", headers=user_headers)).json()
+    assert me_after["first_name"] == "Puja"
+    assert me_after["last_name"] == "Kumari"
+    assert me_after["email"] == checkout_email
+
+    list_res = await client.get(LIST, headers=staff, params={"search": phone})
+    assert list_res.status_code == 200, list_res.text
+    match = next((c for c in list_res.json()["items"] if c["id"] == uid), None)
+    assert match is not None
+    assert match["name"] == "Puja Kumari"
+    assert match["email"] == checkout_email
+
+    ov = await client.get(f"/api/v1/admin/customers/{uid}/overview", headers=staff)
+    assert ov.status_code == 200, ov.text
+    assert ov.json()["profile"]["first_name"] == "Puja"
+    assert ov.json()["profile"]["last_name"] == "Kumari"
+    assert ov.json()["profile"]["email"] == checkout_email
+
+    # Admin full edit updates name, email, phone, password, address, and notes
+    new_email = f"edited.{suffix}@example.com"
+    new_phone = f"98769{int(suffix, 16) % 100000:05d}"
+    new_pw = "AdminSet!99"
+    patch_res = await client.patch(f"/api/v1/admin/customers/{uid}", headers=staff, json={
+        "name": "Ananya Sharma",
+        "email": new_email,
+        "phone": new_phone,
+        "password": new_pw,
+        "address": "MG Road, Patna",
+        "notes": "Verified VIP customer",
+    })
+    assert patch_res.status_code == 200, patch_res.text
+    patched = patch_res.json()
+    assert patched["profile"]["first_name"] == "Ananya"
+    assert patched["profile"]["last_name"] == "Sharma"
+    assert patched["profile"]["email"] == new_email
+    assert patched["profile"]["crm"]["address"] == "MG Road, Patna"
+    assert patched["profile"]["crm"]["notes"] == "Verified VIP customer"
+
+    ov2 = await client.get(f"/api/v1/admin/customers/{uid}/overview", headers=staff)
+    assert ov2.status_code == 200, ov2.text
+    assert ov2.json()["profile"]["first_name"] == "Ananya"
+    assert ov2.json()["profile"]["last_name"] == "Sharma"
+    assert ov2.json()["profile"]["email"] == new_email
+    assert ov2.json()["profile"]["crm"]["notes"] == "Verified VIP customer"
+
+    # Edited credentials can log in
+    login_res = await client.post("/api/v1/auth/login", json={
+        "email": new_email,
+        "password": new_pw,
+    })
+    assert login_res.status_code == 200, login_res.text
