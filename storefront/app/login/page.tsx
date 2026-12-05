@@ -3,8 +3,9 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Eye, EyeOff, Mail, Lock, AlertCircle, Loader2, Smartphone, KeyRound } from "lucide-react";
+import { Eye, EyeOff, Mail, Lock, AlertCircle, Loader2, Smartphone, KeyRound, User as UserIcon } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
+import { storeApi } from "@/lib/store-api";
 import { toast } from "sonner";
 import {
   initMsg91Widget,
@@ -37,7 +38,33 @@ function LoginForm() {
   const [otpCode, setOtpCode] = useState("");
   const [resendIn, setResendIn] = useState(0);
   const [usedWidget, setUsedWidget] = useState(false);
+  const [isNewMobileUser, setIsNewMobileUser] = useState(false);
+  const [otpFullName, setOtpFullName] = useState("");
+  const [otpContactEmail, setOtpContactEmail] = useState("");
+  const [otpNewPassword, setOtpNewPassword] = useState("");
   const resendTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    if (mode !== "otp" || otpChannel !== "phone") {
+      setIsNewMobileUser(false);
+      return;
+    }
+    const clean = otpPhone.replace(/[\s-]/g, "").replace(/^\+?91/, "");
+    if (!/^[6-9]\d{9}$/.test(clean)) {
+      setIsNewMobileUser(false);
+      return;
+    }
+    let active = true;
+    const t = setTimeout(() => {
+      storeApi.checkAvailability({ phone: clean }).then((r) => {
+        if (active) setIsNewMobileUser(!r.phone_taken);
+      }).catch(() => {});
+    }, 350);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [mode, otpChannel, otpPhone]);
 
   useEffect(() => {
     initMsg91Widget();
@@ -101,6 +128,25 @@ function LoginForm() {
     if (otpChannel === "phone" && !/^(\+?91)?[6-9]\d{9}$/.test(id.replace(/[\s-]/g, ""))) {
       setError("Enter a valid 10-digit Indian mobile number");
       return;
+    }
+    if (otpChannel === "phone" && isNewMobileUser) {
+      if (otpContactEmail.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(otpContactEmail.trim())) {
+        setError("Enter a valid email address");
+        return;
+      }
+      if (
+        otpNewPassword &&
+        !(
+          otpNewPassword.length >= 8 &&
+          /[A-Z]/.test(otpNewPassword) &&
+          /[a-z]/.test(otpNewPassword) &&
+          /\d/.test(otpNewPassword) &&
+          /[\W_]/.test(otpNewPassword)
+        )
+      ) {
+        setError("Password must be 8+ characters with uppercase, lowercase, number, and symbol");
+        return;
+      }
     }
     setIsLoading(true);
     try {
@@ -173,7 +219,14 @@ function LoginForm() {
       await verifyOtp(
         otpChannel === "email" ? { email: otpEmail.trim() } : { phone: otpPhone.trim() },
         otpCode,
-        accessToken
+        accessToken,
+        otpChannel === "phone" && isNewMobileUser
+          ? {
+              first_name: otpFullName.trim() || undefined,
+              contact_email: otpContactEmail.trim() || undefined,
+              password: otpNewPassword || undefined,
+            }
+          : undefined
       );
       toast.success("Welcome back!");
       router.push(callbackUrl);
@@ -350,10 +403,71 @@ function LoginForm() {
               </div>
               {otpChannel === "phone" && (
                 <p className="mt-1.5 text-xs text-neutral-400">
-                  Use the mobile number saved on your account.
+                  {isNewMobileUser
+                    ? "New number — we'll create your ELEKTRIX account after OTP verification."
+                    : "Use the mobile number saved on your account."}
                 </p>
               )}
             </div>
+
+            {otpChannel === "phone" && isNewMobileUser && (
+              <div className="space-y-3 rounded-2xl border border-neutral-200 bg-neutral-50/70 p-4">
+                <p className="text-xs font-medium text-neutral-700">
+                  Complete your profile for order updates &amp; password sign-in
+                </p>
+                <div>
+                  <label htmlFor="otp-fullname" className="block text-xs font-medium text-neutral-600 mb-1">
+                    Full Name
+                  </label>
+                  <div className="relative">
+                    <UserIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-400" />
+                    <input
+                      id="otp-fullname"
+                      type="text"
+                      value={otpFullName}
+                      onChange={(e) => setOtpFullName(e.target.value)}
+                      placeholder="Your full name"
+                      className="w-full h-10 pl-9 pr-3 rounded-xl border border-neutral-300 bg-white text-sm outline-none focus:border-neutral-950"
+                      disabled={isLoading}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="otp-contact-email" className="block text-xs font-medium text-neutral-600 mb-1">
+                    Email Address <span className="text-neutral-400">(for invoices &amp; updates)</span>
+                  </label>
+                  <div className="relative">
+                    <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-400" />
+                    <input
+                      id="otp-contact-email"
+                      type="email"
+                      value={otpContactEmail}
+                      onChange={(e) => setOtpContactEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full h-10 pl-9 pr-3 rounded-xl border border-neutral-300 bg-white text-sm outline-none focus:border-neutral-950"
+                      disabled={isLoading}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="otp-new-password" className="block text-xs font-medium text-neutral-600 mb-1">
+                    Password <span className="text-neutral-400">(optional, min 8 chars with A-Z, 0-9 &amp; symbol)</span>
+                  </label>
+                  <div className="relative">
+                    <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-400" />
+                    <input
+                      id="otp-new-password"
+                      type="password"
+                      value={otpNewPassword}
+                      onChange={(e) => setOtpNewPassword(e.target.value)}
+                      placeholder="Set a password for email login"
+                      className="w-full h-10 pl-9 pr-3 rounded-xl border border-neutral-300 bg-white text-sm outline-none focus:border-neutral-950"
+                      disabled={isLoading}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
 
             <button
               type="submit"

@@ -51,7 +51,17 @@ interface AuthCtxValue {
   loading: boolean;
   login: (payload: LoginPayload) => Promise<void>;
   requestOtp: (identifier: OtpIdentifier) => Promise<{ channel: "email" | "sms"; maskedEmail?: string }>;
-  verifyOtp: (identifier: OtpIdentifier, code: string, accessToken?: string) => Promise<void>;
+  verifyOtp: (
+    identifier: OtpIdentifier,
+    code: string,
+    accessToken?: string,
+    profile?: {
+      first_name?: string;
+      last_name?: string;
+      contact_email?: string;
+      password?: string;
+    }
+  ) => Promise<void>;
   register: (payload: RegisterPayload) => Promise<{ verificationRequired: boolean }>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
@@ -198,7 +208,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   /** Exchange the one-time code for tokens, then finish the same post-login
    * steps as the password flow (guest-cart merge + profile fetch). */
   const verifyOtp = useCallback(
-    async ({ email, phone }: OtpIdentifier, code: string, accessToken?: string) => {
+    async (
+      { email, phone }: OtpIdentifier,
+      code: string,
+      accessToken?: string,
+      profile?: {
+        first_name?: string;
+        last_name?: string;
+        contact_email?: string;
+        password?: string;
+      }
+    ) => {
       const data = await apiClient.post<{
         access_token: string;
         refresh_token: string;
@@ -210,6 +230,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           phone: phone ?? null,
           code,
           access_token: accessToken ?? null,
+          ...(profile?.first_name?.trim() ? { first_name: profile.first_name.trim() } : {}),
+          ...(profile?.last_name?.trim() ? { last_name: profile.last_name.trim() } : {}),
+          ...(profile?.contact_email?.trim() ? { contact_email: profile.contact_email.trim() } : {}),
+          ...(profile?.password ? { password: profile.password } : {}),
         },
         true
       );

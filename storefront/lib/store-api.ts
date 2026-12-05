@@ -249,7 +249,8 @@ export interface ShippingAddressInput {
 export interface CheckoutPayload {
   items?: Array<{ product_id: string; variant_id?: string; quantity: number }>;
   address_id?: string;
-  shipping_address?: ShippingAddressInput;
+  shipping_address?: ShippingAddressInput & { email?: string };
+  customer_email?: string;
   coupon_code?: string;
   payment_method: "COD" | "ONLINE";
   notes?: string;

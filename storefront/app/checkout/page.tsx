@@ -106,7 +106,7 @@ export default function CheckoutPage() {
 
 function CheckoutContent() {
   const cart = useCart();
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, refreshUser } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -258,6 +258,13 @@ function CheckoutContent() {
   const [locationHint, setLocationHint] = useState("");
   /** Unsaved new address (used as shipping_address when not saving). */
   const [draftAddress, setDraftAddress] = useState<typeof form | null>(null);
+  const [contactEmail, setContactEmail] = useState("");
+  useEffect(() => {
+    const uEmail = (user?.email || "").trim();
+    if (uEmail && !uEmail.toLowerCase().endsWith("@users.elektrix.in") && !contactEmail) {
+      setContactEmail(uEmail);
+    }
+  }, [user?.email]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handlePincodeChange = async (val: string) => {
     const pin = val.replace(/\D/g, "").slice(0, 6);
@@ -519,13 +526,20 @@ function CheckoutContent() {
   const contactPhone = selectedAddress?.phone || draftAddress?.phone || "";
 
   const buildPayload = () => {
+    const emailTrimmed = contactEmail.trim().toLowerCase();
+    const validContactEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTrimmed) ? emailTrimmed : undefined;
     // Base: the delivery address (always required by the server).
     const base = selectedAddress
-      ? { address_id: selectedAddress.id }
+      ? {
+          address_id: selectedAddress.id,
+          ...(validContactEmail ? { customer_email: validContactEmail } : {}),
+        }
       : {
+          ...(validContactEmail ? { customer_email: validContactEmail } : {}),
           shipping_address: {
             full_name: draftAddress!.full_name.trim(),
             phone: draftAddress!.phone.trim(),
+            ...(validContactEmail ? { email: validContactEmail } : {}),
             line1: draftAddress!.line1.trim(),
             line2: draftAddress!.line2.trim() || undefined,
             city: draftAddress!.city.trim(),
@@ -683,6 +697,11 @@ function CheckoutContent() {
       toast.error("Your cart is empty");
       return;
     }
+    const emailVal = contactEmail.trim();
+    if (emailVal && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal)) {
+      toast.error("Enter a valid contact email address");
+      return;
+    }
     setPlacing(true);
     setPlaceError("");
 
@@ -706,6 +725,7 @@ function CheckoutContent() {
         payment_method: paymentMethod,
         idempotency_key: key,
       });
+      refreshUser().catch(() => {});
 
       if (response.payment_required) {
         // Hand off to the dedicated /pay page IMMEDIATELY: the buyer leaves
@@ -1289,6 +1309,28 @@ function CheckoutContent() {
               )}
 
               
+              </section>
+          )}
+
+          {/* Contact Email (for phone-OTP buyers or custom order confirmation email) */}
+          {singlePage && (
+            <section aria-label="Contact email" className="border border-neutral-200 rounded-2xl p-4 bg-white">
+              <label htmlFor="checkout-email" className="text-sm font-medium block mb-1.5">
+                Order &amp; Invoice Email <span className="text-neutral-400 font-normal">(for confirmation &amp; tracking updates)</span>
+              </label>
+              <input
+                id="checkout-email"
+                type="email"
+                value={contactEmail}
+                onChange={(e) => setContactEmail(e.target.value)}
+                placeholder="you@example.com"
+                className={inputCls}
+              />
+              {user?.email?.toLowerCase().endsWith("@users.elektrix.in") && !contactEmail.trim() && (
+                <p className="text-xs text-amber-700 mt-1.5">
+                  You signed in with your mobile number — add your email so we can send your order confirmation and GST invoice.
+                </p>
+              )}
             </section>
           )}
 
