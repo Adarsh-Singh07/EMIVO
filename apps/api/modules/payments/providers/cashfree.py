@@ -67,8 +67,9 @@ class CashfreeProvider(BasePaymentProvider):
             "order_meta": {
                 # storefront_url is the canonical buyer-facing origin (VPS .env
                 # sets CORS_ORIGINS as a raw string, so cors_origins[0] would
-                # yield just "h").
-                "return_url": f"{settings.storefront_url.rstrip('/')}/pay/{{order_id}}"
+                # yield just "h"). Keep our real order UUID in the path while
+                # passing Cashfree's {order_id} placeholder as a query param.
+                "return_url": f"{settings.storefront_url.rstrip('/')}/pay/{receipt}?cf_order_id={{order_id}}"
             },
             "order_tags": cf_notes,
         }
@@ -122,27 +123,61 @@ class CashfreeProvider(BasePaymentProvider):
             return data[0]
         return data
 
+    @staticmethod
+    def _pick_best_payment(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Prefer a settled SUCCESS attempt over earlier failed/dropped tries."""
+        for p in attempts:
+            if str(p.get("payment_status", "")).upper() == "SUCCESS":
+                return p
+        for p in attempts:
+            if str(p.get("payment_status", "")).upper() in (
+                "PENDING", "NOT_ATTEMPTED", "INITIALIZED", "ACTIVE"
+            ):
+                return p
+        return attempts[0]
+
     async def verify_payment_by_order(self, cf_order_id: str) -> dict[str, Any]:
         """Fetch payment status from Cashfree for a given Cashfree order ID.
-        Returns payment details if successful, empty dict otherwise."""
+        Returns normalized payment details, or empty dict if not yet attempted."""
         url = f"{self.base_url}/orders/{cf_order_id}/payments"
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(url, headers=self._get_headers())
-        
-        if resp.status_code >= 400:
-            logger.error(f"Cashfree verify_payment_by_order failed: {resp.text}")
-            return {}
-            
-        data = resp.json()
-        if isinstance(data, list) and len(data) > 0:
-            # Return the first (most recent) payment
-            payment = data[0]
-            return {
-                "cf_payment_id": payment.get("cf_payment_id"),
-                "payment_status": payment.get("payment_status"),
-                "payment_amount": payment.get("payment_amount"),
-                "payment_message": payment.get("payment_message"),
-            }
+            if resp.status_code >= 400:
+                logger.error(f"Cashfree verify_payment_by_order failed: {resp.text}")
+                return {}
+
+            data = resp.json()
+            if isinstance(data, list) and len(data) > 0:
+                payment = self._pick_best_payment(data)
+                cf_pid = payment.get("cf_payment_id")
+                return {
+                    "cf_payment_id": str(cf_pid) if cf_pid is not None else None,
+                    "payment_status": str(payment.get("payment_status") or "").upper(),
+                    "payment_amount": payment.get("payment_amount"),
+                    "payment_message": payment.get("payment_message"),
+                }
+
+            # Fallback: if /payments is empty, check the order object itself
+            order_resp = await client.get(
+                f"{self.base_url}/orders/{cf_order_id}", headers=self._get_headers()
+            )
+            if order_resp.status_code < 400:
+                odata = order_resp.json() or {}
+                o_status = str(odata.get("order_status") or "").upper()
+                if o_status == "PAID":
+                    return {
+                        "cf_payment_id": None,
+                        "payment_status": "SUCCESS",
+                        "payment_amount": odata.get("order_amount"),
+                        "payment_message": "Order marked PAID by Cashfree",
+                    }
+                if o_status in ("EXPIRED", "TERMINATED"):
+                    return {
+                        "cf_payment_id": None,
+                        "payment_status": "FAILED",
+                        "payment_amount": odata.get("order_amount"),
+                        "payment_message": f"Cashfree order {o_status.lower()}",
+                    }
         return {}
 
     async def refund(

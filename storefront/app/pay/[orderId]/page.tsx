@@ -48,8 +48,14 @@ function PayPageInner() {
   const params = useParams<{ orderId: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const orderId = decodeURIComponent(params.orderId || "");
+  const rawOrderId = decodeURIComponent(params.orderId || "");
+  // Cashfree's return_url replaces {order_id} with cf_<uuid_with_underscores>;
+  // normalize back to our canonical UUID if a legacy session lands here.
+  const orderId = rawOrderId.startsWith("cf_")
+    ? rawOrderId.slice(3).replace(/_/g, "-")
+    : rawOrderId;
   const justPlaced = searchParams.get("placed") === "1";
+  const isGatewayReturn = Boolean(searchParams.get("cf_order_id")) || rawOrderId.startsWith("cf_");
   const { add } = useCart();
 
   const [order, setOrder] = useState<OrderV2 | null>(null);
@@ -108,16 +114,30 @@ function PayPageInner() {
     }
   }, []);
 
-  // Initial load → resolve phase
+  // Initial load → resolve phase (reconcile with gateway first if returning
+  // from a Cashfree redirect or revisiting an awaiting order)
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const o = await refreshOrder(orderId);
+      let o = await refreshOrder(orderId);
       if (cancelled || !o) {
         if (!cancelled) setPhase("gone");
         return;
       }
-      const status = o.status?.toUpperCase();
+      let status = o.status?.toUpperCase();
+      if ((status === "PENDING" || status === "PAYMENT_FAILED") && (isGatewayReturn || !justPlaced)) {
+        try {
+          await storeApi.reconcileOrderPayment(o.id);
+          const synced = await refreshOrder(o.id);
+          if (synced) {
+            o = synced;
+            status = synced.status?.toUpperCase();
+          }
+        } catch {
+          /* non-fatal; regular flow continues */
+        }
+        if (cancelled) return;
+      }
       if (isPaid(status)) {
         setPhase("confirmed");
       } else if (status === "PAYMENT_FAILED") {
@@ -139,7 +159,14 @@ function PayPageInner() {
     (id: string) => {
       pollStart.current = Date.now();
       stopPolling();
+      let tick = 0;
       pollTimer.current = setInterval(async () => {
+        tick += 1;
+        // Every 2nd poll (~6s), ask the backend to query Cashfree/Easebuzz
+        // directly so off-site UPI/bank flows settle even without webhooks.
+        if (tick % 2 === 0) {
+          await storeApi.reconcileOrderPayment(id).catch(() => {});
+        }
         const fresh = await refreshOrder(id);
         if (!fresh) return;
         const st = fresh.status?.toUpperCase();
@@ -307,9 +334,14 @@ function PayPageInner() {
             // ALREADY_PAID (captured) and PAYMENT_PENDING (unknown) are both
             // fine — the refresh below picks up the real state.
             if (!(err instanceof ApiError && ["ALREADY_PAID", "PAYMENT_PENDING", "BAD_REQUEST"].includes(err.code ?? ""))) {
-              console.warn("verify-success failed; falling back to polling", err);
+              console.warn("verify-success failed; falling back to reconcile", err);
+            }
+            if (order?.id) {
+              await storeApi.reconcileOrderPayment(order.id).catch(() => {});
             }
           }
+        } else if (order?.id) {
+          await storeApi.reconcileOrderPayment(order.id).catch(() => {});
         }
         const fresh = await refreshOrder(orderId);
         const freshStatus = fresh?.status?.toUpperCase() || "";

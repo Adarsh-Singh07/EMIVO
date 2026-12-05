@@ -128,6 +128,24 @@ async def verify_payment_success(
 
 
 @router.post(
+    "/reconcile-order/{order_id}",
+)
+async def reconcile_order_payment(
+    order_id: str,
+    service: PaymentService = Depends(get_payment_service),
+    current_user: User = Depends(get_current_user),
+):
+    """Query the payment gateway (Cashfree / Easebuzz) for this order's
+    payment attempts and synchronize local order + inventory state."""
+    is_staff = await service._is_staff()
+    return await service.reconcile_order_payments(
+        order_id=order_id,
+        allow_restore_expired=is_staff,
+        include_failed=True,
+    )
+
+
+@router.post(
     "/{payment_id}/fail",
     response_model=PaymentResponse,
 )

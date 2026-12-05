@@ -13,6 +13,7 @@ Guarantees:
 import json
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
 from sqlalchemy import text
@@ -36,15 +37,16 @@ logger = logging.getLogger(__name__)
 
 
 def _amount_str_to_paise(value: Any) -> Optional[int]:
-    """Parse a provider amount string ('1499.00') into integer paise.
+    """Parse a provider amount string or number ('1499.00') into integer paise.
 
+    Uses Decimal to avoid float truncation (e.g. 19.99 * 100 -> 1998.99999998).
     Returns None when the value is missing/unparseable so callers can skip
     the check instead of failing open."""
-    if value is None:
+    if value is None or value == "":
         return None
     try:
-        return round(float(value) * 100)
-    except (TypeError, ValueError):
+        return int((Decimal(str(value)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, TypeError, ValueError):
         return None
 
 
@@ -258,25 +260,20 @@ class PaymentService:
                     {"reason": f"provider switched to {requested_name}"},
                 )
                 active = None
-            # Reconcile with Easebuzz BEFORE reopening: the gateway session may
-            # already be dead ('transaction failed' page), or the payment may
-            # have succeeded without our callback hearing about it.
-            elif (active_provider == "easebuzz" and meta.get("txnid")
-                    and active.status == PaymentStatus.CREATED):
+            # Reconcile with the gateway BEFORE reopening: the gateway session
+            # may already have succeeded without our callback/webhook arriving,
+            # or already be dead.
+            elif active_provider in ("cashfree", "easebuzz") and active.status in (
+                PaymentStatus.CREATED, PaymentStatus.PENDING
+            ):
                 try:
-                    fetched = await get_provider("easebuzz").fetch_payment(meta["txnid"])
-                    g_status = str(fetched.get("status", "")).upper()
-                except Exception:
-                    g_status = ""
-                if g_status == "SUCCESS":
-                    settled = fetched.get("raw", {}) or {}
-                    settled_paise = _amount_str_to_paise(settled.get("amount"))
-                    if settled_paise is None or settled_paise == order.total:
-                        await self._capture(active, settled.get("easepayid") or meta["txnid"],
-                                            source="easebuzz_status_api")
-                        raise DomainException("Payment already completed", code="ALREADY_PAID", status_code=409)
-                if g_status in ("FAILED", "FAILURE", "BOUNCED") or g_status.startswith("USERCANCEL"):
-                    await self._fail(active, f"gateway_{g_status.lower()}", meta["txnid"])
+                    outcome = await self.reconcile_payment(active)
+                except Exception as exc:
+                    logger.warning("reconcile on resume failed payment=%s: %s", active.id, exc)
+                    outcome = "pending"
+                if outcome == "captured":
+                    raise DomainException("Payment already completed", code="ALREADY_PAID", status_code=409)
+                if outcome == "failed":
                     active = None  # fall through to a fresh attempt below
             if active and active.status in (PaymentStatus.CREATED, PaymentStatus.PENDING):
                 meta = active.metadata_info or {}
@@ -420,26 +417,44 @@ class PaymentService:
 
             cf_payment = await payment_provider.verify_payment_by_order(cf_order_id)
             if not cf_payment:
-                raise DomainException("Could not verify payment with Cashfree", code="PAYMENT_FAILED", status_code=502)
+                raise DomainException(
+                    "Cashfree payment not yet confirmed",
+                    code="PAYMENT_PENDING",
+                    status_code=409,
+                )
 
-            payment_status = cf_payment.get("payment_status")
-            if payment_status != "SUCCESS":
-                await self._fail(payment, cf_payment.get("payment_message") or "payment_failed", cf_payment.get("cf_payment_id", ""))
+            payment_status = str(cf_payment.get("payment_status") or "").upper()
+            cf_pid_raw = cf_payment.get("cf_payment_id")
+            cf_pid_str = str(cf_pid_raw) if cf_pid_raw is not None else ""
+            if payment_status in ("FAILED", "USER_DROPPED", "CANCELLED", "VOID"):
+                await self._fail(
+                    payment,
+                    cf_payment.get("payment_message") or f"cashfree_{payment_status.lower()}",
+                    cf_pid_str,
+                )
                 raise DomainException(f"Payment not successful: {payment_status}", code="BAD_REQUEST", status_code=400)
+            if payment_status != "SUCCESS":
+                # Pending / in-flight UPI/netbanking attempt — leave payment open
+                # so the webhook, polling, or reconcile can capture once settled.
+                raise DomainException(
+                    f"Cashfree payment not yet confirmed (status={payment_status or 'unknown'})",
+                    code="PAYMENT_PENDING",
+                    status_code=409,
+                )
 
             # Settled amount must match the local total (Cashfree reports major units)
-            settled_major = cf_payment.get("payment_amount")
-            if settled_major is not None and round(float(settled_major) * 100) != payment.amount:
+            settled_paise = _amount_str_to_paise(cf_payment.get("payment_amount"))
+            if settled_paise is not None and settled_paise != payment.amount:
                 await self.repository.log_event(
                     payment_id, "cashfree_settled_amount_mismatch",
-                    {"settled_paise": round(float(settled_major) * 100), "expected_paise": payment.amount},
+                    {"settled_paise": settled_paise, "expected_paise": payment.amount},
                 )
                 await self.db.commit()
                 raise DomainException(
                     "Settled amount does not match the order total",
                     code="BAD_REQUEST", status_code=400,
                 )
-            provider_payment_id = cf_payment.get("cf_payment_id", provider_payment_id)
+            provider_payment_id = cf_pid_str or str(provider_payment_id or cf_order_id)
         elif payment_provider.name == "easebuzz":
             # Easebuzz: the status API is the ONLY source of truth. Client-
             # supplied signatures/hashes prove nothing (the salt must be
@@ -499,29 +514,106 @@ class PaymentService:
         )
         return res.scalar() in ("staff", "owner", "platform_admin")
 
-    async def _capture(self, payment: Payment, provider_payment_id: str, source: str) -> Payment:
-        """Idempotent capture transition: payment CAPTURED, order CONFIRMED,
+    @staticmethod
+    def _is_auto_expired_order(order: Order) -> bool:
+        """True only when an order was automatically cancelled by the payment window
+        expiry job (never when manually cancelled by customer or staff)."""
+        if order.status != OrderStatus.CANCELLED:
+            return False
+        notes = order.notes or ""
+        return (
+            "[unpaid order expired" in notes
+            or "[payment retry window expired" in notes
+        )
+
+    async def _reserve_if_released(self, order: Order, order_items: list) -> bool:
+        """Re-reserve released stock inside a savepoint before committing sale."""
+        if order.stock_committed or order.stock_released_at is None:
+            return True
+        try:
+            async with self.db.begin_nested():
+                await self.inventory.reserve_for_order(order, order_items)
+            order.stock_released_at = None
+            return True
+        except DomainException as exc:
+            if exc.code == "OUT_OF_STOCK":
+                return False
+            raise
+
+    async def _capture(
+        self,
+        payment: Payment,
+        provider_payment_id: str,
+        source: str,
+        *,
+        allow_restore_expired: bool = False,
+    ) -> Payment:
+        """Idempotent capture transition: payment SUCCESS, order CONFIRMED,
         reserved stock committed, notification enqueued."""
+        provider_pid_str = str(provider_payment_id) if provider_payment_id else ""
         fresh = await self.repository.get_by_id(payment.id)
-        if fresh.status == PaymentStatus.SUCCESS:
+        order = await self.order_repository.get_by_id(payment.order_id)
+
+        can_confirm_order = bool(
+            order and (
+                order.status in (OrderStatus.PENDING, OrderStatus.PAYMENT_FAILED)
+                or (allow_restore_expired and self._is_auto_expired_order(order))
+            )
+        )
+        if fresh.status == PaymentStatus.SUCCESS and not can_confirm_order:
             return fresh
 
-        await self.repository.update_status(
-            payment_id=payment.id,
-            status=PaymentStatus.SUCCESS,
-            provider_payment_id=provider_payment_id,
-        )
-        await self.repository.log_event(
-            payment_id=payment.id,
-            event_type="payment_captured",
-            payload={"provider_payment_id": provider_payment_id, "source": source},
-        )
+        if fresh.status != PaymentStatus.SUCCESS:
+            await self.repository.update_status(
+                payment_id=payment.id,
+                status=PaymentStatus.SUCCESS,
+                provider_payment_id=provider_pid_str or fresh.provider_payment_id,
+            )
+            await self.repository.log_event(
+                payment_id=payment.id,
+                event_type="payment_captured",
+                payload={"provider_payment_id": provider_pid_str, "source": source},
+            )
 
-        order = await self.order_repository.get_by_id(payment.order_id)
-        if order and order.status in (OrderStatus.PENDING, OrderStatus.PAYMENT_FAILED):
+        if order and can_confirm_order:
+            from modules.orders.models import OrderItem
+            from sqlalchemy import select as _select
+
+            items_res = await self.db.execute(
+                _select(OrderItem).where(OrderItem.order_id == order.id)
+            )
+            order_items = list(items_res.scalars().all())
+            was_expired = self._is_auto_expired_order(order)
+
+            reserved_ok = await self._reserve_if_released(order, order_items)
+            if was_expired and not reserved_ok:
+                order.notes = (
+                    (order.notes or "").strip()
+                    + "\n[payment verified from gateway after expiry — OUT OF STOCK, refund required]"
+                )
+                await self.order_repository.update(order)
+                await self.repository.log_event(
+                    payment_id=payment.id,
+                    event_type="payment_captured_expired_out_of_stock",
+                    payload={"provider_payment_id": provider_pid_str, "source": source},
+                )
+                await self.db.commit()
+                return await self.repository.get_by_id(payment.id)
+
             order.status = OrderStatus.CONFIRMED
+            if was_expired:
+                order.notes = (
+                    (order.notes or "").strip()
+                    + "\n[payment verified from gateway — order restored]"
+                )
+            elif not reserved_ok:
+                order.notes = (
+                    (order.notes or "").strip()
+                    + "\n[payment captured after stock release — review inventory]"
+                )
             await self.order_repository.update(order)
-            await self.inventory.commit_for_order(order)
+            if reserved_ok:
+                await self.inventory.commit_for_order(order)
 
             # Fetch user info for the confirmation email
             res = await self.db.execute(
@@ -531,14 +623,6 @@ class PaymentService:
             user_row = res.mappings().first()
             user_email = user_row["email"] if user_row else None
             user_first_name = user_row["first_name"] if user_row else None
-
-            # Fetch order items for the confirmation email
-            from modules.orders.models import OrderItem
-            from sqlalchemy import select as _select
-            items_res = await self.db.execute(
-                _select(OrderItem).where(OrderItem.order_id == order.id)
-            )
-            order_items = list(items_res.scalars().all())
 
             # Payment email FIRST, then the order-confirmation email: the outbox
             # worker dispatches in event order, so payment.captured is emitted
@@ -552,7 +636,7 @@ class PaymentService:
                     "user_id": str(order.user_id),
                     "payment_id": str(payment.id),
                     "amount": payment.amount,
-                    "provider_payment_id": provider_payment_id,
+                    "provider_payment_id": provider_pid_str,
                     "payment_gateway": payment.provider.value.lower() if payment.provider else "",
                 },
             ))
@@ -569,7 +653,7 @@ class PaymentService:
                     "first_name": user_first_name,
                     "total": order.total,
                     "amount": payment.amount,
-                    "provider_payment_id": provider_payment_id,
+                    "provider_payment_id": provider_pid_str,
                     "payment_gateway": payment.provider.value.lower() if payment.provider else "",
                     "payment_method": "ONLINE",
                     "items": [
@@ -579,6 +663,12 @@ class PaymentService:
                     "shipping_address": order.shipping_address,
                 },
             ))
+        elif order and order.status in (OrderStatus.CANCELLED, OrderStatus.REFUNDED):
+            await self.repository.log_event(
+                payment_id=payment.id,
+                event_type="payment_captured_on_terminal_order",
+                payload={"order_status": order.status.value, "source": source},
+            )
 
         await self.db.commit()
         return await self.repository.get_by_id(payment.id)
@@ -643,9 +733,17 @@ class PaymentService:
             raise DomainException("Payment not found", code="NOT_FOUND", status_code=404)
         if str(payment.user_id) != str(user_id):
             raise DomainException("Payment does not belong to user", code="FORBIDDEN", status_code=403)
-        if payment.status in (PaymentStatus.CAPTURED, PaymentStatus.REFUNDED):
+        if payment.status in (PaymentStatus.SUCCESS, PaymentStatus.REFUNDED):
             return payment
-        return await self.record_failure(payment, reason)
+        # Reconcile with gateway first so a delayed client dismissal never fails
+        # a payment that already succeeded on Cashfree/Easebuzz.
+        if payment.provider.value.lower() in ("cashfree", "easebuzz"):
+            try:
+                if await self.reconcile_payment(payment) == "captured":
+                    return await self.repository.get_by_id(payment.id)
+            except Exception as exc:
+                logger.warning("reconcile on client failure check failed payment=%s: %s", payment.id, exc)
+        return await self._fail(payment, reason)
 
     # ------------------------------------------------------------------ #
     # Refunds (staff)                                                     #
@@ -791,6 +889,156 @@ class PaymentService:
         )
 
     # ------------------------------------------------------------------ #
+    # Gateway Reconciliation (Cashfree + Easebuzz)                        #
+    # ------------------------------------------------------------------ #
+
+    async def reconcile_payment(
+        self, payment: Payment, *, allow_restore_expired: bool = False
+    ) -> str:
+        """Query the payment's gateway directly and synchronize local state.
+
+        Returns one of: "captured" | "failed" | "pending" | "skipped".
+        """
+        if payment.status == PaymentStatus.SUCCESS:
+            if allow_restore_expired:
+                order = await self.order_repository.get_by_id(payment.order_id)
+                if order and self._is_auto_expired_order(order):
+                    await self._capture(
+                        payment,
+                        str(payment.provider_payment_id or payment.provider_order_id or ""),
+                        source=f"{payment.provider.value.lower()}_reconcile",
+                        allow_restore_expired=True,
+                    )
+            return "captured"
+        if payment.status == PaymentStatus.REFUNDED:
+            return "skipped"
+
+        pname = payment.provider.value.lower()
+        if pname == "cashfree":
+            if not payment.provider_order_id:
+                return "skipped"
+            cf_payment = await get_provider("cashfree").verify_payment_by_order(
+                payment.provider_order_id
+            )
+            if not cf_payment:
+                return "pending"
+            pstatus = str(cf_payment.get("payment_status") or "").upper()
+            cf_pid = str(cf_payment.get("cf_payment_id") or "")
+            if pstatus == "SUCCESS":
+                settled_paise = _amount_str_to_paise(cf_payment.get("payment_amount"))
+                if settled_paise is not None and settled_paise != payment.amount:
+                    await self.repository.log_event(
+                        payment.id,
+                        "cashfree_settled_amount_mismatch",
+                        {"settled_paise": settled_paise, "expected_paise": payment.amount},
+                    )
+                    await self.db.commit()
+                    return "pending"
+                await self._capture(
+                    payment,
+                    cf_pid or payment.provider_order_id,
+                    source="cashfree_status_api",
+                    allow_restore_expired=allow_restore_expired,
+                )
+                return "captured"
+            if pstatus in ("FAILED", "USER_DROPPED", "CANCELLED", "VOID") and payment.status in (
+                PaymentStatus.CREATED, PaymentStatus.PENDING
+            ):
+                await self._fail(
+                    payment,
+                    cf_payment.get("payment_message") or f"cashfree_{pstatus.lower()}",
+                    cf_pid or None,
+                )
+                return "failed"
+            return "pending"
+
+        if pname == "easebuzz":
+            txnid = (payment.metadata_info or {}).get("txnid", "") or payment.provider_order_id
+            if not txnid:
+                return "skipped"
+            fetched = await get_provider("easebuzz").fetch_payment(txnid)
+            g_status = str(fetched.get("status", "")).upper()
+            if g_status == "SUCCESS":
+                settled = fetched.get("raw", {}) or {}
+                settled_paise = _amount_str_to_paise(settled.get("amount"))
+                if settled_paise is not None and settled_paise != payment.amount:
+                    await self.repository.log_event(
+                        payment.id,
+                        "easebuzz_settled_amount_mismatch",
+                        {"settled_paise": settled_paise, "expected_paise": payment.amount},
+                    )
+                    await self.db.commit()
+                    return "pending"
+                await self._capture(
+                    payment,
+                    str(settled.get("easepayid") or txnid),
+                    source="easebuzz_status_api",
+                    allow_restore_expired=allow_restore_expired,
+                )
+                return "captured"
+            if (
+                g_status in ("FAILED", "FAILURE", "BOUNCED") or g_status.startswith("USERCANCEL")
+            ) and payment.status in (PaymentStatus.CREATED, PaymentStatus.PENDING):
+                await self._fail(payment, f"gateway_{g_status.lower()}", txnid)
+                return "failed"
+            return "pending"
+
+        return "skipped"
+
+    async def reconcile_order_payments(
+        self,
+        order_id: str,
+        *,
+        allow_restore_expired: bool = False,
+        include_failed: bool = False,
+    ) -> dict:
+        """Check every non-terminal (and optionally failed/expired) Payment for
+        an order against its gateway and return the resulting order state."""
+        order = await self.order_repository.get_by_id(order_id)
+        if not order:
+            raise DomainException("Order not found", code="NOT_FOUND", status_code=404)
+
+        current_user = await self._get_current_user_id()
+        if current_user and str(order.user_id) != current_user:
+            if not await self._is_staff():
+                raise DomainException("Not your order", code="FORBIDDEN", status_code=403)
+
+        from sqlalchemy import select as _select
+        stmt = (
+            _select(Payment)
+            .where(Payment.order_id == str(order.id))
+            .order_by(Payment.created_at.desc())
+        )
+        payments = list((await self.db.execute(stmt)).scalars().all())
+
+        last_outcome = "skipped"
+        for pmt in payments:
+            if pmt.status == PaymentStatus.REFUNDED:
+                continue
+            if pmt.status == PaymentStatus.FAILED and not (include_failed or allow_restore_expired):
+                continue
+            if pmt.status in (PaymentStatus.CANCELLED, PaymentStatus.EXPIRED) and not allow_restore_expired:
+                continue
+            try:
+                outcome = await self.reconcile_payment(
+                    pmt, allow_restore_expired=allow_restore_expired
+                )
+            except Exception as exc:
+                logger.warning("reconcile_order_payments error payment=%s: %s", pmt.id, exc)
+                outcome = "pending"
+            last_outcome = outcome
+            if outcome == "captured":
+                break
+
+        refreshed = await self.order_repository.get_by_id(order.id)
+        return {
+            "order_id": str(order.id),
+            "order_number": order.order_number,
+            "order_status": refreshed.status.value if refreshed else order.status.value,
+            "reconciled": last_outcome,
+        }
+
+    # ------------------------------------------------------------------ #
     # Webhook (source of truth)                                           #
     # ------------------------------------------------------------------ #
 
@@ -804,50 +1052,80 @@ class PaymentService:
         payload_str = raw_payload.decode("utf-8", errors="replace")
         payload_to_verify = timestamp + payload_str
 
-        # This handler serves the Cashfree webhook route — always verify with
-        # the Cashfree provider + its dedicated webhook secret, regardless of
-        # which gateway is the env default.
+        # Cashfree signs webhooks with your PG Client Secret (or a dedicated
+        # CASHFREE_WEBHOOK_SECRET if separately configured). Accept either
+        # configured non-empty secret so a missing/stale webhook_secret override
+        # never drops genuine Cashfree notifications.
         provider = get_provider("cashfree")
-        webhook_secret = settings.cashfree_webhook_secret.get_secret_value()
-        if not webhook_secret:
+        candidate_secrets = [
+            s for s in (
+                settings.cashfree_webhook_secret.get_secret_value(),
+                settings.cashfree_client_secret.get_secret_value(),
+            )
+            if s
+        ]
+        if not candidate_secrets:
+            logger.error("Cashfree webhook rejected: neither CASHFREE_WEBHOOK_SECRET nor CASHFREE_CLIENT_SECRET is set")
             raise DomainException("Payment provider not configured", code="PAYMENT_FAILED")
 
-        is_valid = await provider.verify_signature(payload_to_verify, signature, webhook_secret)
+        is_valid = False
+        for secret in candidate_secrets:
+            if await provider.verify_signature(payload_to_verify, signature, secret):
+                is_valid = True
+                break
         if not is_valid:
+            logger.warning(
+                "Cashfree webhook: invalid signature (ts=%s sig_prefix=%s)",
+                timestamp, (signature or "")[:8],
+            )
             raise DomainException("Invalid webhook signature", code="BAD_REQUEST", status_code=400)
 
         payload = json.loads(payload_str)
         event_name = payload.get("type", "")
         entity = payload.get("data", {})
 
-        # Idempotency: same provider event delivered twice must no-op.
+        # Idempotency check BEFORE executing side effects; commit the dedup marker
+        # AFTER processing succeeds so a transient race (e.g. payment_not_found)
+        # never permanently poisons Cashfree retries for 7 days.
         import hashlib
-        # Cashfree events usually have a unique combination of type + payment_id, or we can just hash the payload
-        payment_id = entity.get("payment", {}).get("cf_payment_id", "")
+        pay_entity = entity.get("payment") or {}
+        payment_id = str(pay_entity.get("cf_payment_id") or "")
         dedup_id = f"{event_name}_{payment_id}" if payment_id else hashlib.sha256(raw_payload).hexdigest()
-        
+
         from core.redis import redis_manager
         dedup_key = f"webhook:seen:{dedup_id}"
-        first_time = await redis_manager.client.set(dedup_key, event_name, nx=True, ex=7 * 24 * 3600)
-        if not first_time:
+        if await redis_manager.client.get(dedup_key):
             return {"status": "duplicate_ignored", "event": event_name}
 
-
-
         handled = None
+        should_mark_seen = True
         try:
             if event_name == "PAYMENT_SUCCESS_WEBHOOK":
                 handled = await self._webhook_payment_captured(entity)
             elif event_name == "PAYMENT_FAILED_WEBHOOK":
                 handled = await self._webhook_payment_failed(entity)
-            elif event_name in ("REFUND_PROCESSED_WEBHOOK"):
+            elif event_name == "PAYMENT_USER_DROPPED_WEBHOOK":
+                handled = await self._webhook_payment_user_dropped(entity)
+            elif event_name in ("REFUND_PROCESSED_WEBHOOK",):
                 handled = {"refund": True}
             else:
                 handled = {"ignored": True}
+
+            if isinstance(handled, dict) and handled.get("payment_not_found"):
+                should_mark_seen = False
+                order_eid = ((entity.get("order") or {}).get("order_id")) or "?"
+                logger.warning(
+                    "Cashfree webhook %s: payment_not_found order_id=%s cf_payment_id=%s",
+                    event_name, order_eid, payment_id or "?",
+                )
         except DomainException as exc:
             # Log but 200 — payment provider retries on non-2xx and we may just not
             # have the payment locally yet (race with initiate).
+            should_mark_seen = False
             logger.warning("webhook %s handling issue: %s", event_name, exc.message)
+
+        if should_mark_seen:
+            await redis_manager.client.set(dedup_key, event_name, nx=True, ex=7 * 24 * 3600)
 
         return {"status": "success", "event": event_name, "handled": handled}
 
@@ -873,6 +1151,22 @@ class PaymentService:
             row = res.mappings().first()
             if row:
                 return await self.repository.get_by_id(row["id"])
+            # Fallback: Cashfree sets order_id = "cf_<uuid_with_underscores>" and also
+            # echoes order_tags.order_id.
+            local_order_id = (order_entity.get("order_tags") or {}).get("order_id")
+            if not local_order_id and isinstance(provider_order_id, str) and provider_order_id.startswith("cf_"):
+                local_order_id = provider_order_id[3:].replace("_", "-")
+            if local_order_id:
+                res = await self.db.execute(
+                    text(
+                        "SELECT * FROM payments WHERE order_id = :oid AND provider = 'CASHFREE' "
+                        "ORDER BY created_at DESC LIMIT 1"
+                    ),
+                    {"oid": str(local_order_id)},
+                )
+                row = res.mappings().first()
+                if row:
+                    return await self.repository.get_by_id(row["id"])
         return None
 
     async def _webhook_payment_captured(self, entity: dict) -> dict:
@@ -881,20 +1175,37 @@ class PaymentService:
             return {"payment_not_found": True}
         pay_entity = entity.get("payment") or {}
 
-        # Amount integrity from the provider itself
+        # Amount integrity from the provider itself (Decimal avoids float truncation)
         provider_amount = pay_entity.get("payment_amount")
-        # Cashfree returns amount in major units, so we convert to paise
-        if provider_amount is not None and int(float(provider_amount) * 100) != payment.amount:
+        settled_paise = _amount_str_to_paise(provider_amount)
+        if settled_paise is not None and settled_paise != payment.amount:
             await self.repository.log_event(
                 payment.id, "webhook_amount_mismatch",
-                {"provider_amount": provider_amount, "local_amount": payment.amount},
+                {"provider_amount": provider_amount, "settled_paise": settled_paise, "local_amount": payment.amount},
             )
             await self.db.commit()
-            logger.error("webhook amount mismatch payment=%s", payment.id)
+            logger.error("webhook amount mismatch payment=%s expected=%s got=%s", payment.id, payment.amount, settled_paise)
             return {"amount_mismatch": True}
 
-        await self._capture(payment, str(pay_entity.get("cf_payment_id", "")), source="webhook")
+        cf_pid = str(pay_entity.get("cf_payment_id") or payment.provider_order_id or "")
+        await self._capture(payment, cf_pid, source="webhook", allow_restore_expired=True)
         return {"captured": True}
+
+    async def _webhook_payment_user_dropped(self, entity: dict) -> dict:
+        payment = await self._find_payment_by_entity(entity)
+        if not payment:
+            return {"payment_not_found": True}
+        pay_entity = entity.get("payment") or {}
+        await self.repository.log_event(
+            payment.id,
+            "payment_user_dropped",
+            {
+                "cf_payment_id": str(pay_entity.get("cf_payment_id") or ""),
+                "payment_message": pay_entity.get("payment_message") or "user_dropped",
+            },
+        )
+        await self.db.commit()
+        return {"user_dropped_logged": True}
 
     async def _webhook_payment_failed(self, entity: dict) -> dict:
         payment = await self._find_payment_by_entity(entity)

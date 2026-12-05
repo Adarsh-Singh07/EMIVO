@@ -63,13 +63,34 @@ class OrderService:
     #   > 2 h: order is cancelled; the buyer can reorder from the page     #
     # ------------------------------------------------------------------ #
 
+    async def _reconcile_before_expiry(self, order: Order) -> str:
+        """Ask the payment gateway whether this order was actually paid before
+        expiring it. Returns 'captured', 'unpaid', or 'error'."""
+        try:
+            from modules.payments.service import PaymentService
+
+            res = await PaymentService(self.session).reconcile_order_payments(
+                str(order.id), include_failed=True
+            )
+            if res.get("reconciled") == "captured" or res.get("order_status") == OrderStatus.CONFIRMED.value:
+                await self.session.refresh(order)
+                return "captured"
+            return "unpaid"
+        except Exception as exc:
+            logger.warning(
+                "apply_payment_window: gateway check failed for order=%s (%s) — deferring expiry",
+                order.id, exc,
+            )
+            return "error"
+
     async def apply_payment_window(self, order: Order) -> None:
         """Lazily advance a failed-payment order through its retry window.
         Called on order reads and payment initiation — it mutates only when
         a threshold has been crossed, so it is safe to call repeatedly."""
         from datetime import timedelta
 
-        # Stale unpaid ONLINE orders: 2 hours after placement, cancel + release
+        # Stale unpaid ONLINE orders: 2 hours after placement, verify with the
+        # gateway FIRST, and only cancel + release if genuinely unpaid.
         if order.status == OrderStatus.PENDING:
             if (order.payment_method or "").upper() != "ONLINE":
                 return
@@ -78,6 +99,8 @@ class OrderService:
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=timezone.utc)
                 if datetime.now(timezone.utc) - created >= timedelta(hours=2):
+                    if await self._reconcile_before_expiry(order) != "unpaid":
+                        return
                     if order.stock_released_at is None:
                         await self.inventory.release_for_order(order)
                         order.stock_released_at = datetime.now(timezone.utc)
@@ -100,6 +123,8 @@ class OrderService:
 
         changed = False
         if age >= timedelta(hours=2):
+            if await self._reconcile_before_expiry(order) != "unpaid":
+                return
             if order.stock_released_at is None:
                 await self.inventory.release_for_order(order)
                 order.stock_released_at = now

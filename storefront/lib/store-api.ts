@@ -880,6 +880,18 @@ export const storeApi = {
     });
   },
 
+  /** Query Cashfree/Easebuzz for all attempts on this order and capture if paid. */
+  reconcileOrderPayment(orderId: string): Promise<{
+    order_id: string;
+    order_number?: string | null;
+    order_status: string;
+    reconciled: string;
+  }> {
+    return fetchApi(`/payments/reconcile-order/${encodeURIComponent(orderId)}`, {
+      method: "POST",
+    });
+  },
+
   /** Record a payment failure or cancellation from client checkout lightbox. */
   recordPaymentFailure(paymentId: string, reason?: string): Promise<{ id: string; status?: string }> {
     return fetchApi(`/payments/${encodeURIComponent(paymentId)}/fail`, {

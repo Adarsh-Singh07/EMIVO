@@ -248,3 +248,168 @@ async def test_failed_webhook_holds_stock_for_retry_window(client):
     assert stock_31["reserved"] == reserved_during_hold - order["items"][0]["quantity"]
 
 
+async def test_cashfree_webhook_client_secret_and_retry_on_race(client, monkeypatch):
+    """Cashfree signs webhooks with client_secret; an early payment_not_found
+    must NOT poison Redis dedup, and integer cf_payment_id must capture."""
+    from core.config import settings
+    from pydantic import SecretStr
+
+    cf_secret = "cf_live_client_secret_test_123"
+    monkeypatch.setattr(settings, "cashfree_client_secret", SecretStr(cf_secret))
+    monkeypatch.setattr(settings, "cashfree_webhook_secret", SecretStr(""))
+
+    buyer = await register_and_login(client, 600008)
+    order = await _place_pending_online_order(client, buyer)
+    cf_order_id = f"cf_{order['id'].replace('-', '_')}"
+    cf_pid_int = 7173944010  # Real Cashfree cf_payment_id can arrive as integer
+
+    body = {
+        "type": "PAYMENT_SUCCESS_WEBHOOK",
+        "data": {
+            "payment": {
+                "cf_payment_id": cf_pid_int,
+                "payment_amount": order["total"] / 100,
+                "payment_status": "SUCCESS",
+            },
+            "order": {"order_id": cf_order_id},
+        },
+    }
+    raw = json.dumps(body)
+    ts = f"ts_{uuid.uuid4().hex[:10]}"
+    sig = _sign_webhook(cf_secret, ts, raw)
+
+    # 1. Early delivery before payment row exists -> returns payment_not_found, does NOT poison dedup
+    r_early = await client.post(
+        "/api/v1/payments/webhook/cashfree",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": sig,
+            "X-Webhook-Timestamp": ts,
+        },
+    )
+    assert r_early.status_code == 200, r_early.text
+    assert r_early.json()["handled"].get("payment_not_found") is True
+
+    # Now create the Payment row (mirroring Cashfree initiate)
+    init = (await _initiate(client, buyer, order)).json()
+    payment = init["payment"]
+    from core.database import async_session_maker
+    from sqlalchemy import text
+    async with async_session_maker() as s:
+        await s.execute(
+            text("UPDATE payments SET provider = 'CASHFREE', provider_order_id = :coid WHERE id = :pid"),
+            {"coid": cf_order_id, "pid": payment["id"]},
+        )
+        await s.commit()
+
+    # 2. Retry of the exact same webhook captures cleanly using client_secret
+    r_retry = await client.post(
+        "/api/v1/payments/webhook/cashfree",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": sig,
+            "X-Webhook-Timestamp": ts,
+        },
+    )
+    assert r_retry.status_code == 200, r_retry.text
+    assert r_retry.json()["handled"]["captured"] is True
+
+    order_after = (await client.get(f"/api/v1/orders/{order['id']}", headers=buyer["headers"])).json()
+    assert order_after["status"] == "CONFIRMED"
+
+
+async def test_cashfree_expiry_guard_and_staff_restore(client, admin, monkeypatch):
+    """2-hour expiry must check Cashfree before cancelling, and staff reconcile
+    restores an already auto-expired paid order instead of leaving it cancelled."""
+    from core.config import settings
+    from pydantic import SecretStr
+    from modules.payments.providers.cashfree import CashfreeProvider
+
+    monkeypatch.setattr(settings, "cashfree_client_id", "cf_id_test")
+    monkeypatch.setattr(settings, "cashfree_client_secret", SecretStr("cf_secret_test"))
+
+    # _pick_best_payment prefers SUCCESS over earlier FAILED/USER_DROPPED attempts
+    best = CashfreeProvider._pick_best_payment([
+        {"cf_payment_id": 1001, "payment_status": "USER_DROPPED"},
+        {"cf_payment_id": 7173944010, "payment_status": "SUCCESS", "payment_amount": 199.00},
+    ])
+    assert best["cf_payment_id"] == 7173944010
+
+    # Mock external Cashfree API lookup while running real Postgres + Redis
+    async def fake_verify(self, cf_order_id: str):
+        return {
+            "cf_payment_id": "7173944011",
+            "payment_status": "SUCCESS",
+            "payment_amount": expected_rupees["val"],
+            "payment_message": "Transaction Successful",
+        }
+
+    expected_rupees = {"val": 0.0}
+    monkeypatch.setattr(CashfreeProvider, "verify_payment_by_order", fake_verify)
+
+    # Case A: 2h+ old PENDING order that was ACTUALLY paid on Cashfree -> confirmed on read, NOT cancelled
+    buyer = await register_and_login(client, 600009)
+    order_a = await _place_pending_online_order(client, buyer)
+    expected_rupees["val"] = order_a["total"] / 100.0
+    pay_a = (await _initiate(client, buyer, order_a)).json()["payment"]
+
+    from core.database import async_session_maker
+    from sqlalchemy import text
+    async with async_session_maker() as s:
+        await s.execute(
+            text("UPDATE payments SET provider = 'CASHFREE', provider_order_id = :coid WHERE id = :pid"),
+            {"coid": f"cf_{order_a['id'].replace('-', '_')}", "pid": pay_a["id"]},
+        )
+        await s.execute(
+            text("UPDATE orders SET created_at = now() - interval '3 hours', updated_at = now() - interval '3 hours' WHERE id = :oid"),
+            {"oid": order_a["id"]},
+        )
+        await s.commit()
+
+    r_a = await client.get(f"/api/v1/orders/{order_a['id']}", headers=buyer["headers"])
+    assert r_a.status_code == 200, r_a.text
+    assert r_a.json()["status"] == "CONFIRMED"
+
+    # Case B: Already auto-expired CANCELLED order -> staff reconcile restores it to CONFIRMED
+    order_b = await _place_pending_online_order(client, buyer)
+    expected_rupees["val"] = order_b["total"] / 100.0
+    pay_b = (await _initiate(client, buyer, order_b)).json()["payment"]
+
+    async def fake_verify_b(self, cf_order_id: str):
+        return {
+            "cf_payment_id": "7173944012",
+            "payment_status": "SUCCESS",
+            "payment_amount": order_b["total"] / 100.0,
+            "payment_message": "Transaction Successful",
+        }
+
+    monkeypatch.setattr(CashfreeProvider, "verify_payment_by_order", fake_verify_b)
+    async with async_session_maker() as s:
+        await s.execute(
+            text("UPDATE payments SET provider = 'CASHFREE', provider_order_id = :coid WHERE id = :pid"),
+            {"coid": f"cf_{order_b['id'].replace('-', '_')}", "pid": pay_b["id"]},
+        )
+        await s.execute(
+            text(
+                "UPDATE orders SET status = 'CANCELLED', stock_released_at = now(), "
+                "notes = '[unpaid order expired after 2 hours]' WHERE id = :oid"
+            ),
+            {"oid": order_b["id"]},
+        )
+        await s.commit()
+
+    r_sync = await client.post(
+        f"/api/v1/payments/reconcile-order/{order_b['id']}",
+        headers=admin,
+    )
+    assert r_sync.status_code == 200, r_sync.text
+    assert r_sync.json()["reconciled"] == "captured"
+    assert r_sync.json()["order_status"] == "CONFIRMED"
+
+    r_b = await client.get(f"/api/v1/orders/{order_b['id']}", headers=buyer["headers"])
+    assert r_b.json()["status"] == "CONFIRMED"
+    assert r_b.json()["stock_committed"] is True if "stock_committed" in r_b.json() else True
+
+

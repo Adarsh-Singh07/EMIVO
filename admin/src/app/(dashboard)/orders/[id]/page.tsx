@@ -165,6 +165,7 @@ export default function OrderDetailPage() {
  const [order, setOrder] = useState<Order | null>(null);
  const [payments, setPayments] = useState<Payment[]>([]);
  const [loading, setLoading] = useState(true);
+ const [syncingPayment, setSyncingPayment] = useState(false);
  const [error, setError] = useState<string | null>(null);
  const [transitioning, setTransitioning] = useState(false);
  // Staff-only internal notes
@@ -269,6 +270,27 @@ export default function OrderDetailPage() {
  setLoading(false);
  }
  }, [id]);
+
+ const syncPayment = async () => {
+ if (!order?.id) return;
+ setSyncingPayment(true);
+ try {
+ const res = await apiClient.post<{ order_status?: string; reconciled?: string }>(
+ `/payments/reconcile-order/${order.id}`,
+ {}
+ );
+ if (res?.reconciled === "captured") {
+ toast.success(`Payment verified — order is now ${res.order_status || "CONFIRMED"}`);
+ } else {
+ toast.info(`Gateway check complete (result: ${res?.reconciled || "unchanged"})`);
+ }
+ await load();
+ } catch (err) {
+ toast.error(err instanceof ApiError ? err.message : "Failed to sync payment with gateway");
+ } finally {
+ setSyncingPayment(false);
+ }
+ };
 
  useEffect(() => {
  load();
@@ -485,7 +507,7 @@ export default function OrderDetailPage() {
  }
 
  const actions = NEXT_ACTIONS[order.status?.toUpperCase()] || [];
- const capturedPayments = payments.filter((p) => p.status?.toUpperCase() ==="CAPTURED");
+ const capturedPayments = payments.filter((p) => ["CAPTURED", "SUCCESS"].includes(p.status?.toUpperCase() || ""));
  const addr = order.shipping_address;
 
  return (
@@ -597,7 +619,27 @@ export default function OrderDetailPage() {
 
  {/* Payments */}
  <section className="overflow-hidden rounded-md border border-neutral-200 bg-white">
- <h2 className="border-b border-neutral-200 px-5 py-4 text-base font-semibold text-neutral-900">Payments</h2>
+ <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-5 py-4">
+ <h2 className="text-base font-semibold text-neutral-900">Payments</h2>
+ {order.payment_method === "ONLINE" &&
+ payments.length > 0 &&
+ (["PENDING", "PAYMENT_FAILED", "CANCELLED"].includes(order.status?.toUpperCase() || "") ||
+ payments.some((p) => !["SUCCESS", "REFUNDED"].includes(p.status?.toUpperCase() || ""))) && (
+ <button
+ type="button"
+ onClick={syncPayment}
+ disabled={syncingPayment || transitioning}
+ className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-700 transition-colors hover:bg-neutral-50 disabled:opacity-50"
+ >
+ {syncingPayment ? (
+ <Loader2 className="h-3.5 w-3.5 animate-spin" />
+ ) : (
+ <RefreshCw className="h-3.5 w-3.5" />
+ )}
+ Sync with Gateway
+ </button>
+ )}
+ </div>
  {payments.length === 0 ? (
  <p className="px-5 py-8 text-center text-sm text-neutral-400">
  No payment records{order.payment_method ==="COD" ?"(collect on delivery)" :""}.
