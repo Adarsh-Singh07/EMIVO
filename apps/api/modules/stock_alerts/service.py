@@ -39,13 +39,67 @@ class StockAlertService:
         if not norm_phone or len(norm_phone) < 10:
             raise DomainException("Invalid mobile number", code="INVALID_PHONE", status_code=400)
 
+        from modules.users.profile_sync import is_placeholder_name, is_synthetic_email
+
+        # Ensure tenant RLS context so both guest storefront calls and WhatsApp/chatbot
+        # handlers can upsert stock_alerts cleanly.
+        from core.store import get_store_business_id
+        try:
+            store_bid = await get_store_business_id(self.session)
+            await self.session.execute(
+                text("SELECT set_config('app.business_id', :bid, true)"),
+                {"bid": str(store_bid)},
+            )
+        except Exception:
+            pass
+
         # Check product exists
         prod = (await self.session.execute(
-            text("SELECT id, name, slug, business_id FROM products WHERE id = :pid AND deleted_at IS NULL"),
+            text("SELECT id, name, slug, business_id FROM products WHERE id = :pid"),
             {"pid": product_id},
         )).mappings().first()
         if not prod:
             raise DomainException("Product not found", code="NOT_FOUND", status_code=404)
+
+        raw_email = (email or "").strip().lower()
+        clean_email = raw_email if (raw_email and "@" in raw_email and not is_synthetic_email(raw_email)) else None
+        resolved_first_name: Optional[str] = None
+
+        # Always attach matching user's real email (and user_id if anonymous/WhatsApp)
+        # so restock alerts notify via both WhatsApp and Email automatically.
+        p10 = norm_phone[-10:]
+        user_lookup = None
+        if user_id:
+            user_lookup = (await self.session.execute(
+                text(
+                    "SELECT id, email, first_name FROM users "
+                    "WHERE deleted_at IS NULL AND id = :uid LIMIT 1"
+                ),
+                {"uid": str(user_id)},
+            )).mappings().first()
+        if not user_lookup:
+            user_lookup = (await self.session.execute(
+                text(
+                    "SELECT id, email, first_name FROM users "
+                    "WHERE deleted_at IS NULL AND phone IN (:p10, :p12, :pplus) LIMIT 1"
+                ),
+                {"p10": p10, "p12": f"91{p10}", "pplus": f"+91{p10}"},
+            )).mappings().first()
+
+        if user_lookup:
+            if not user_id:
+                user_id = str(user_lookup["id"])
+            if not is_placeholder_name(user_lookup["first_name"]):
+                resolved_first_name = str(user_lookup["first_name"]).strip()
+            if not clean_email:
+                u_email = (user_lookup["email"] or "").strip().lower()
+                if u_email and "@" in u_email and not is_synthetic_email(u_email):
+                    clean_email = u_email
+
+        requested_channel = (channel or "whatsapp").strip().lower()
+        if requested_channel not in ("whatsapp", "email", "both"):
+            requested_channel = "whatsapp"
+        effective_channel = "both" if (clean_email and requested_channel != "email") else requested_channel
 
         # Upsert stock alert
         await self.session.execute(
@@ -56,18 +110,23 @@ class StockAlertService:
                     notified_at = NULL,
                     email = COALESCE(EXCLUDED.email, stock_alerts.email),
                     user_id = COALESCE(EXCLUDED.user_id, stock_alerts.user_id),
-                    channel = EXCLUDED.channel
+                    channel = CASE
+                        WHEN COALESCE(EXCLUDED.email, stock_alerts.email) IS NOT NULL
+                             AND EXCLUDED.channel != 'email'
+                        THEN 'both'
+                        ELSE EXCLUDED.channel
+                    END
             """),
             {
                 "uid": user_id,
                 "pid": product_id,
                 "phone": norm_phone,
-                "email": (email or "").strip().lower() or None,
-                "channel": channel or "whatsapp",
+                "email": clean_email,
+                "channel": effective_channel,
             },
         )
 
-        # Queue confirmation outbox event for WhatsApp template notify_me_confirm
+        # Queue confirmation outbox event (WhatsApp template + confirmation email when available)
         self.session.add(OutboxEvent(
             tenant_id=str(prod["business_id"]),
             type="stock_alert.subscribed",
@@ -76,8 +135,10 @@ class StockAlertService:
                 "product_name": prod["name"],
                 "slug": prod["slug"],
                 "phone": norm_phone,
-                "email": email,
+                "email": clean_email,
                 "user_id": user_id,
+                "channel": effective_channel,
+                **({"first_name": resolved_first_name} if resolved_first_name else {}),
             },
         ))
         await self.session.commit()

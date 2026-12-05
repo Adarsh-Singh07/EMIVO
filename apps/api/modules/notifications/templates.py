@@ -1048,6 +1048,46 @@ def seller_return_refunded(p: dict, storefront_url: str) -> tuple[str, str]:
     )
 
 
+def stock_alert_subscribed(p: dict, storefront_url: str) -> tuple[str, str]:
+    product_name = _esc(p.get("product_name") or "your requested item")
+    slug = _esc(p.get("slug") or "")
+    product_url = f"{storefront_url}/product/{slug}" if slug else f"{storefront_url}/shop"
+    greet = f"Hi {_esc(p.get('first_name'))}," if p.get("first_name") else "Hi,"
+    body = (
+        f"{greet}<br /><br />"
+        f"Your restock alert is active for <b style='color:{INK};'>{product_name}</b>. "
+        "We'll message you on WhatsApp and send an email the moment stock returns."
+    )
+    return f"Restock alert active · {product_name}", _shell(
+        "Restock alert confirmed",
+        body,
+        product_url,
+        "View product",
+        preheader=f"We'll notify you as soon as {product_name} is back in stock.",
+        pill=("ALERT SET", GREEN),
+    )
+
+
+def product_back_in_stock(p: dict, storefront_url: str) -> tuple[str, str]:
+    product_name = _esc(p.get("product_name") or "Your requested item")
+    slug = _esc(p.get("slug") or "")
+    product_url = f"{storefront_url}/product/{slug}" if slug else f"{storefront_url}/shop"
+    greet = f"Hi {_esc(p.get('first_name'))}," if p.get("first_name") else "Hi,"
+    body = (
+        f"{greet}<br /><br />"
+        f"<b style='color:{INK};'>{product_name}</b> is available to order again on ELEKTRIX. "
+        "Stock is limited — check availability and place your order below."
+    )
+    return f"{product_name} is back in stock", _shell(
+        "Back in stock",
+        body,
+        product_url,
+        "Shop now",
+        preheader=f"{product_name} is back in stock on ELEKTRIX.",
+        pill=("IN STOCK", GREEN),
+    )
+
+
 TEMPLATES = {
     "order.created": order_created,
     "payment.captured": payment_captured,
@@ -1080,4 +1120,6 @@ TEMPLATES = {
     "seller.return.requested": seller_return_requested,
     "seller.return.approved": seller_return_approved,
     "seller.return.refunded": seller_return_refunded,
+    "stock_alert.subscribed": stock_alert_subscribed,
+    "product.back_in_stock": product_back_in_stock,
 }

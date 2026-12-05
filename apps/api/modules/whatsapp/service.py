@@ -390,40 +390,69 @@ class WhatsAppService:
             return f"⚠️ Could not start return for *{order_row['order_number']}*: {msg}"
 
     async def _handle_stock_alert_prompt(self, msg: str, phone: str, user_id: Optional[str]) -> str:
-        """Handles explicit back-in-stock intent or guides customer."""
+        """Handles explicit back-in-stock intent from direct WhatsApp chat requests."""
         from modules.stock_alerts.service import StockAlertService
 
-        # Try to detect product match from catalog
-        match_prod = (await self.session.execute(
-            text("""
-                SELECT id, name, slug 
-                FROM products 
-                WHERE status = 'ACTIVE' 
-                  AND (to_tsvector('english', name) @@ plainto_tsquery('english', :q) 
-                       OR name ILIKE :like_q)
-                ORDER BY created_at DESC LIMIT 1
-            """),
-            {"q": msg, "like_q": f"%{msg}%"},
-        )).mappings().first()
+        # Extract product phrase from sentences like:
+        # "Hi ELEKTRIX, please notify me when Atlas AH-101 Fan Heater(White) is back in stock!"
+        cleaned_q = msg.strip()
+        m_phrase = re.search(
+            r"notify\s+me\s+(?:when|about|for)\s+(.+?)(?:\s+(?:is|are)\s+back\s+in\s+stock.*|\s*[!?.]*$)",
+            cleaned_q,
+            re.IGNORECASE,
+        )
+        if m_phrase:
+            cleaned_q = m_phrase.group(1).strip()
+        else:
+            cleaned_q = re.sub(
+                r"(?:hi\s+elektrix[,:\s]*|please\s+|notify\s+me|back\s+in\s+stock|restock\s+alert)",
+                " ",
+                cleaned_q,
+                flags=re.IGNORECASE,
+            ).strip(" ,.!?:;-")
+
+        match_prod = None
+        if cleaned_q:
+            match_prod = (await self.session.execute(
+                text("""
+                    SELECT id, name, slug
+                    FROM products
+                    WHERE status = 'ACTIVE'
+                      AND (
+                          name ILIKE :like_q
+                          OR to_tsvector('english', name) @@ plainto_tsquery('english', :q)
+                      )
+                    ORDER BY CASE WHEN lower(name) = lower(:q) THEN 0 WHEN name ILIKE :like_q THEN 1 ELSE 2 END,
+                             created_at DESC
+                    LIMIT 1
+                """),
+                {"q": cleaned_q, "like_q": f"%{cleaned_q}%"},
+            )).mappings().first()
 
         if match_prod:
             try:
-                await StockAlertService(self.session).subscribe(
+                res = await StockAlertService(self.session).subscribe(
                     product_id=str(match_prod["id"]),
                     phone=phone,
                     user_id=user_id,
+                    channel="both",
+                )
+                channels_note = (
+                    "on *WhatsApp & Email*"
+                    if res.email
+                    else "on *WhatsApp* (add your email at https://elektrix.in/account/profile?setup=email to get email alerts too)"
                 )
                 return (
-                    f"🔔 *Done!* You're subscribed for *{match_prod['name']}*.\n\n"
-                    f"We will message you on WhatsApp as soon as stock arrives at our central warehouse! ⚡"
+                    f"🔔 *Restock alert active* for *{match_prod['name']}*.\n\n"
+                    f"We'll notify you {channels_note} as soon as stock returns."
                 )
             except Exception as e:
                 logger.warning("Error subscribing alert: %s", e)
 
         return (
-            "🔔 *Back-in-Stock Alerts* ⚡\n\n"
-            "Tell me the exact product name you'd like an alert for (e.g. *'Notify me when 48V Lithium Battery is back'*), "
-            "or visit the product page on https://elektrix.in and tap *'Notify Me on WhatsApp'*!"
+            "🔔 *Back-in-Stock Alerts*\n\n"
+            "Reply with the product name you'd like an alert for (for example, *Notify me when Atlas AH-101 Fan Heater is back in stock*), "
+            "and we'll alert you on WhatsApp and email when it's available."
         )
 
     async def _handle_ai_chat(self, user_id: Optional[str], user_name: str, phone: str, message: str) -> str:

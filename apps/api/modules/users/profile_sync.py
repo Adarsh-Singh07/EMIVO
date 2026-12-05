@@ -208,3 +208,63 @@ async def sync_customer_profile_from_contact(
             text("SELECT set_config('app.user_id', :uid, true)"),
             {"uid": str(restore_user_id)},
         )
+    if effective_email and not is_synthetic_email(effective_email):
+        await resolve_email_setup_notification(session, uid, effective_email)
+
+
+async def ensure_email_setup_notification(
+    session: AsyncSession,
+    user_id: str,
+    email: Optional[str],
+) -> None:
+    """Create one unread in-app notification prompting the user to add a real email
+    if they only have a synthetic @users.elektrix.in (or empty) address."""
+    if email and email.strip() and not is_synthetic_email(email):
+        return
+    await session.execute(text("SELECT set_config('app.user_id', :uid, true)"), {"uid": str(user_id)})
+    exists = (
+        await session.execute(
+            text(
+                "SELECT 1 FROM notifications "
+                "WHERE user_id = :uid AND type = 'account.email_required' AND read_at IS NULL "
+                "LIMIT 1"
+            ),
+            {"uid": str(user_id)},
+        )
+    ).scalar()
+    if exists:
+        return
+    await session.execute(
+        text("""
+            INSERT INTO notifications (id, user_id, type, title, body, link, data, created_at)
+            VALUES (
+                :id,
+                :uid,
+                'account.email_required',
+                'Add your email address',
+                'Add your email address to receive order confirmations, GST invoices, and back-in-stock alerts.',
+                '/account/profile?setup=email',
+                '{"action": "setup_email"}'::jsonb,
+                now()
+            )
+        """),
+        {"id": str(uuid.uuid4()), "uid": str(user_id)},
+    )
+
+
+async def resolve_email_setup_notification(
+    session: AsyncSession,
+    user_id: str,
+    email: Optional[str],
+) -> None:
+    """Mark any unread email-setup reminder as read once a real email is saved."""
+    if not email or not email.strip() or is_synthetic_email(email):
+        return
+    await session.execute(text("SELECT set_config('app.user_id', :uid, true)"), {"uid": str(user_id)})
+    await session.execute(
+        text(
+            "UPDATE notifications SET read_at = now() "
+            "WHERE user_id = :uid AND type = 'account.email_required' AND read_at IS NULL"
+        ),
+        {"uid": str(user_id)},
+    )

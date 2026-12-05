@@ -26,9 +26,18 @@ class UserService:
     async def update_user(self, user_id: str, data: UserUpdate) -> User:
         user = await self.get_user_by_id(user_id)
         await self._bind_rls_owner(user_id)
+        from modules.users.profile_sync import is_synthetic_email, sync_customer_profile_from_contact
+
+        requested_email: str | None = None
         if getattr(data, "email", None) is not None:
-            user.email = data.email
-            user.is_email_verified = False
+            cleaned_email = str(data.email).strip().lower()
+            if is_synthetic_email(cleaned_email):
+                raise DomainException(
+                    "Please enter your real personal email address.",
+                    code="INVALID_EMAIL",
+                    status_code=400,
+                )
+            requested_email = cleaned_email
         if data.first_name is not None:
             user.first_name = data.first_name
         if data.last_name is not None:
@@ -51,4 +60,14 @@ class UserService:
         if data.wishlist is not None:
             user.wishlist = data.wishlist
 
+        if requested_email is not None or not is_synthetic_email(user.email):
+            await self.session.flush()
+            await sync_customer_profile_from_contact(
+                self.session,
+                user,
+                full_name=f"{user.first_name or ''} {user.last_name or ''}".strip() or None,
+                email=requested_email,
+                phone=user.phone,
+                force=bool(requested_email),
+            )
         return await self.repository.update(user)

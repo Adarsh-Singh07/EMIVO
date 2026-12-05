@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Heart,
   User,
@@ -16,6 +16,7 @@ import {
   Bell,
   Search,
   Package,
+  Mail,
 } from "lucide-react";
 import { useCart } from "./CartProvider";
 import SearchBox from "./SearchBox";
@@ -117,6 +118,12 @@ export default function Header() {
   const wishlist = useWishlist();
   const compareIds = useCompareIds();
   const router = useRouter();
+  const pathname = usePathname();
+  const [emailBannerDismissed, setEmailBannerDismissed] = useState(false);
+
+  const missingRealEmail = Boolean(
+    user && (!user.email || user.email.trim().toLowerCase().endsWith("@users.elektrix.in"))
+  );
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -298,7 +305,11 @@ export default function Header() {
                     <div className="absolute right-0 top-full mt-2 z-40 w-52 rounded-2xl border border-neutral-200 bg-white shadow-xl overflow-hidden">
                       <div className="px-4 py-3 border-b border-neutral-100">
                         <p className="text-xs text-neutral-500">Signed in as</p>
-                        <p className="text-sm font-semibold truncate">{user.email}</p>
+                        <p className="text-sm font-semibold truncate">
+                          {user.email?.toLowerCase().endsWith("@users.elektrix.in")
+                            ? user.phone || displayName
+                            : user.email}
+                        </p>
                       </div>
                       <nav className="p-2">
                         <Link
@@ -453,7 +464,7 @@ export default function Header() {
                   {pinError}
                 </p>
               ) : (
-                <p className="text-[11px] text-neutral-400 mt-2">
+                <p className="text-[11px] text-neutral-600 mt-2">
                   Enter pincode to check delivery options
                 </p>
               )}
@@ -461,6 +472,35 @@ export default function Header() {
           </>
         )}
       </header>
+
+      {missingRealEmail && !emailBannerDismissed && pathname !== "/account/profile" && (
+        <div className="border-b border-neutral-200 bg-neutral-50 text-neutral-900">
+          <div className="max-w-[1400px] mx-auto px-4 py-2 flex items-center justify-between gap-3 text-xs sm:text-sm">
+            <div className="flex items-center gap-2 min-w-0">
+              <Mail className="w-4 h-4 text-neutral-700 shrink-0" />
+              <span className="truncate sm:whitespace-normal">
+                Add your email address for order receipts, GST invoices, and back-in-stock alerts.
+              </span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <Link
+                href="/account/profile?setup=email"
+                className="font-semibold text-neutral-950 underline underline-offset-2 hover:text-neutral-700"
+              >
+                Add email
+              </Link>
+              <button
+                type="button"
+                onClick={() => setEmailBannerDismissed(true)}
+                aria-label="Dismiss email reminder"
+                className="p-1 text-neutral-600 hover:text-neutral-950"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mobile Drawer Overlay */}
       {mobileOpen && (

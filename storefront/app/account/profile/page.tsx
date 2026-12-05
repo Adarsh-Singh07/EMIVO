@@ -36,17 +36,27 @@ export default function ProfilePage() {
   const [confirmText, setConfirmText] = useState("");
   const [deleting, setDeleting] = useState(false);
 
+  const needsEmailSetup = Boolean(
+    user && (!user.email || user.email.trim().toLowerCase().endsWith("@users.elektrix.in"))
+  );
+
   useEffect(() => {
     if (user) {
       setFirstName(user.first_name || "");
       setLastName(user.last_name || "");
-      setEmail(user.email || "");
-      setPhone((user as any).phone || "");
+      const rawEmail = (user.email || "").trim();
+      setEmail(rawEmail.toLowerCase().endsWith("@users.elektrix.in") ? "" : rawEmail);
+      setPhone(String((user as any).phone || "").replace(/\D/g, "").slice(-10));
     }
   }, [user]);
 
   const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || trimmedEmail.endsWith("@users.elektrix.in")) {
+      toast.error("Please enter your real email address");
+      return;
+    }
     if (phone && !/^\d{10}$/.test(phone)) {
       toast.error("Mobile number must be exactly 10 digits");
       return;
@@ -56,7 +66,7 @@ export default function ProfilePage() {
       await apiClient.put("/users/me", {
         first_name: firstName,
         last_name: lastName,
-        email: email,
+        email: trimmedEmail,
         ...(phone ? { phone } : {}),
       });
       await refreshUser();
@@ -145,6 +155,15 @@ export default function ProfilePage() {
 
       <h1 className="text-2xl font-bold tracking-tight mb-8">Your Profile</h1>
 
+      {needsEmailSetup && (
+        <div className="mb-6 rounded-2xl border border-neutral-300 bg-neutral-50 p-4 text-sm text-neutral-900">
+          <p className="font-semibold">Add your email address</p>
+          <p className="text-neutral-600 mt-0.5">
+            Enter your personal email below and save to receive order confirmations, GST invoices, and back-in-stock alerts.
+          </p>
+        </div>
+      )}
+
       {/* Profile form */}
       <div className="bg-white border border-neutral-200 rounded-3xl p-6 sm:p-8 mb-6">
         <h2 className="text-base font-semibold mb-6 flex items-center gap-2">
@@ -178,17 +197,21 @@ export default function ProfilePage() {
             <div className="flex items-center justify-between">
               <label className="text-sm font-medium text-neutral-700 flex items-center">
                 Email Address
-                {user.is_email_verified ? (
-                  <span className="inline-flex items-center gap-1 text-xs text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full font-medium ml-2">
+                {needsEmailSetup ? (
+                  <span className="inline-flex items-center gap-1 text-xs text-neutral-700 bg-neutral-100 border border-neutral-300 px-2 py-0.5 rounded-full font-medium ml-2">
+                    Required
+                  </span>
+                ) : user.is_email_verified ? (
+                  <span className="inline-flex items-center gap-1 text-xs text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full font-medium ml-2">
                     <CheckCircle2 className="w-3 h-3" /> Verified
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full font-medium ml-2">
+                  <span className="inline-flex items-center gap-1 text-xs text-neutral-700 bg-neutral-100 px-2 py-0.5 rounded-full font-medium ml-2">
                     Unverified
                   </span>
                 )}
               </label>
-              {!user.is_email_verified && !verifyingEmail && (
+              {!needsEmailSetup && !user.is_email_verified && !verifyingEmail && (
                 <button
                   type="button"
                   onClick={handleRequestEmailOtp}
@@ -201,13 +224,15 @@ export default function ProfilePage() {
               )}
             </div>
             <div className="relative">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-neutral-400">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-neutral-600">
                 <Mail className="h-4 w-4" />
               </div>
               <input
+                id="profile-email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
                 className="block w-full pl-10 pr-3 py-2.5 border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-950 focus:border-neutral-950 outline-none text-sm"
                 required
               />

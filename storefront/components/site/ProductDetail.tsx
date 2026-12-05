@@ -23,6 +23,8 @@ import {
   Store,
   Bell,
   CheckCircle2,
+  MessageCircle,
+  ArrowUpRight,
 } from "lucide-react";
 import type { StoreSellerOffer } from "@/lib/products";
 import PincodeChecker from "./PincodeChecker";
@@ -210,16 +212,32 @@ export default function ProductDetail({
   const wished = wishlist.has(product.id);
   const comparing = compareIds.includes(product.id);
 
-  // Back-in-stock alert (WhatsApp Notify Me)
+  // Back-in-stock alert (WhatsApp + Email)
+  const userHasRealEmail = Boolean(
+    user?.email && !user.email.trim().toLowerCase().endsWith("@users.elektrix.in")
+  );
   const [notifyPhone, setNotifyPhone] = useState(user?.phone?.replace(/\D/g, "").slice(-10) || "");
+  const [notifyEmail, setNotifyEmail] = useState(userHasRealEmail && user?.email ? user.email : "");
   const [notifyLoading, setNotifyLoading] = useState(false);
   const [notifySuccess, setNotifySuccess] = useState(false);
+  const [notifyViaBoth, setNotifyViaBoth] = useState(false);
 
   useEffect(() => {
     if (user?.phone && !notifyPhone) {
       setNotifyPhone(user.phone.replace(/\D/g, "").slice(-10));
     }
-  }, [user, notifyPhone]);
+    if (user?.email && !user.email.trim().toLowerCase().endsWith("@users.elektrix.in") && !notifyEmail) {
+      setNotifyEmail(user.email);
+    }
+  }, [user, notifyPhone, notifyEmail]);
+
+  const cleanRealEmail = (val: string): string | undefined => {
+    const trimmed = val.trim().toLowerCase();
+    if (!trimmed) return undefined;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return undefined;
+    if (trimmed.endsWith("@users.elektrix.in")) return undefined;
+    return trimmed;
+  };
 
   const handleNotifyMe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,16 +246,48 @@ export default function ProductDetail({
       toast.error("Please enter a valid 10-digit mobile number");
       return;
     }
+    const rawEmail = notifyEmail.trim();
+    const resolvedEmail = cleanRealEmail(rawEmail);
+    if (rawEmail && !resolvedEmail) {
+      toast.error("Please enter a valid personal email address");
+      return;
+    }
     setNotifyLoading(true);
     try {
-      await storeApi.subscribeStockAlert(product.id, clean, user?.email);
+      await storeApi.subscribeStockAlert(
+        product.id,
+        clean,
+        resolvedEmail,
+        resolvedEmail ? "both" : "whatsapp"
+      );
+      setNotifyViaBoth(Boolean(resolvedEmail));
       setNotifySuccess(true);
-      toast.success("Subscribed! We'll message you on WhatsApp as soon as it's restocked.");
+      toast.success(
+        resolvedEmail
+          ? "Subscribed! We'll notify you on WhatsApp & email when stock returns."
+          : "Subscribed! We'll message you on WhatsApp when stock returns."
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to set up stock alert";
       toast.error(msg);
     } finally {
       setNotifyLoading(false);
+    }
+  };
+
+  const handleWhatsAppPriorityClick = () => {
+    const clean = notifyPhone.replace(/\D/g, "").slice(-10);
+    if (clean.length === 10) {
+      const resolvedEmail = cleanRealEmail(notifyEmail);
+      storeApi
+        .subscribeStockAlert(product.id, clean, resolvedEmail, resolvedEmail ? "both" : "whatsapp")
+        .then(() => {
+          setNotifyViaBoth(Boolean(resolvedEmail));
+          setNotifySuccess(true);
+        })
+        .catch(() => {
+          // Opening WhatsApp chat still works cleanly even if background call fails
+        });
     }
   };
 
@@ -618,51 +668,94 @@ export default function ProductDetail({
 
           {/* CTAs or Notify Me When Out of Stock */}
           {outOfStock ? (
-            <div className="mt-6 p-4 rounded-2xl bg-amber-50/80 border border-amber-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-1.5">
-                <Bell className="w-5 h-5 text-amber-600 shrink-0" />
-                <span className="font-semibold text-neutral-900 text-sm sm:text-base">Out of Stock — Get Notified on WhatsApp</span>
-              </div>
-              <p className="text-xs sm:text-sm text-neutral-600 mb-3">
-                Be the first to know when this item is restocked at our central warehouse.
-              </p>
-              {notifySuccess ? (
-                <div className="flex items-center gap-2 text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-sm font-medium">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                  You're on the list! We'll alert you on WhatsApp the moment it's back.
+            <div className="mt-6 rounded-2xl border border-neutral-200 bg-white p-4 sm:p-5">
+              <div className="flex items-start gap-2.5">
+                <Bell className="w-4 h-4 text-neutral-900 mt-0.5 shrink-0" />
+                <div>
+                  <h3 className="font-semibold text-neutral-950 text-sm sm:text-base leading-snug">
+                    Notify when back in stock
+                  </h3>
+                  <p className="text-xs sm:text-sm text-neutral-600 mt-0.5">
+                    Request a restock alert on WhatsApp chat, or subscribe with mobile and email below.
+                  </p>
                 </div>
-              ) : (
-                <form onSubmit={handleNotifyMe} className="flex flex-col sm:flex-row gap-2">
-                  <div className="relative flex-1">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400 text-sm font-semibold">+91</span>
-                    <input
-                      type="tel"
-                      value={notifyPhone}
-                      onChange={(e) => setNotifyPhone(e.target.value.replace(/\D/g, "").slice(0, 10))}
-                      placeholder="10-digit mobile number"
-                      className="w-full pl-12 pr-3 py-2.5 bg-white border border-neutral-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-neutral-900"
-                    />
+              </div>
+
+              {/* Priority CTA: Direct WhatsApp Chat Request */}
+              <a
+                href={`https://wa.me/918092024066?text=${encodeURIComponent(
+                  `Hi ELEKTRIX, please notify me when ${product.name} is back in stock!`
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={handleWhatsAppPriorityClick}
+                className="mt-4 w-full h-11 px-4 rounded-xl bg-[#166534] hover:bg-[#14532d] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <MessageCircle className="w-4 h-4 shrink-0" />
+                <span>Request restock alert on WhatsApp</span>
+                <ArrowUpRight className="w-4 h-4 shrink-0" />
+              </a>
+
+              <div className="mt-4 pt-4 border-t border-neutral-200">
+                <p className="text-xs font-medium text-neutral-700 mb-2.5">
+                  Or subscribe for automatic WhatsApp &amp; email alerts
+                </p>
+
+                {notifySuccess ? (
+                  <div className="flex items-center gap-2.5 text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-sm font-medium">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>
+                      {notifyViaBoth
+                        ? "Alert saved. We'll notify you on WhatsApp and email as soon as stock returns."
+                        : "Alert saved. We'll message you on WhatsApp as soon as stock returns."}
+                    </span>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={notifyLoading || notifyPhone.length < 10}
-                    className="h-10 px-5 bg-neutral-950 text-white rounded-xl text-sm font-semibold hover:bg-neutral-800 disabled:opacity-50 transition-all active:scale-95 inline-flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    {notifyLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bell className="w-4 h-4" />}
-                    Notify Me
-                  </button>
-                </form>
-              )}
-              <div className="mt-3 pt-2.5 border-t border-amber-200/60 flex items-center justify-between text-xs text-neutral-600">
-                <span>Or subscribe directly via chat:</span>
-                <a
-                  href={`https://wa.me/918092024066?text=${encodeURIComponent(`Hi ELEKTRIX, please notify me when ${product.name} is back in stock!`)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="font-semibold text-emerald-700 hover:text-emerald-800 inline-flex items-center gap-1 underline"
-                >
-                  WhatsApp Direct &rarr;
-                </a>
+                ) : (
+                  <form onSubmit={handleNotifyMe} className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="relative">
+                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-700 text-sm font-semibold">
+                          +91
+                        </span>
+                        <input
+                          type="tel"
+                          inputMode="numeric"
+                          aria-label="Mobile number for restock alert"
+                          value={notifyPhone}
+                          onChange={(e) => setNotifyPhone(e.target.value.replace(/\D/g, "").slice(0, 10))}
+                          placeholder="10-digit mobile number"
+                          className="w-full h-10 pl-12 pr-3 bg-white border border-neutral-300 rounded-xl text-sm text-neutral-950 placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-neutral-950"
+                        />
+                      </div>
+                      <input
+                        type="email"
+                        aria-label="Email address for restock alert"
+                        value={notifyEmail}
+                        onChange={(e) => setNotifyEmail(e.target.value)}
+                        placeholder="Email for mail alert (optional)"
+                        className="w-full h-10 px-3.5 bg-white border border-neutral-300 rounded-xl text-sm text-neutral-950 placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-neutral-950"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="submit"
+                        disabled={notifyLoading || notifyPhone.length < 10}
+                        className="h-10 px-5 bg-neutral-950 text-white rounded-xl text-sm font-semibold hover:bg-neutral-800 disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-2"
+                      >
+                        {notifyLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bell className="w-4 h-4" />}
+                        {notifyEmail.trim() ? "Notify via WhatsApp & Email" : "Notify via WhatsApp"}
+                      </button>
+                      {user && !userHasRealEmail && !notifyEmail.trim() && (
+                        <Link
+                          href="/account/profile?setup=email"
+                          className="text-xs font-medium text-neutral-700 underline underline-offset-2 hover:text-neutral-950"
+                        >
+                          Add email to your profile
+                        </Link>
+                      )}
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
           ) : (

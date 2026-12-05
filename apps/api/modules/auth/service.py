@@ -726,6 +726,13 @@ class AuthService:
 
             await self.redis.delete(otp_key)  # single use
 
+        from modules.users.profile_sync import (
+            ensure_email_setup_notification,
+            is_synthetic_email,
+            split_full_name,
+            sync_customer_profile_from_contact,
+        )
+
         user = await self._find_user_by_identifier(email=email, phone=phone)
         if not user:
             # Auto-provision verified customer account on successful OTP verification
@@ -752,7 +759,6 @@ class AuthService:
             if not clean_first and not clean_last:
                 clean_first = "Customer"
             elif clean_first and not clean_last and " " in clean_first:
-                from modules.users.profile_sync import split_full_name
                 clean_first, clean_last = split_full_name(clean_first)
             raw_pwd = password if (password and password.strip()) else secrets.token_urlsafe(32)
             user = User(
@@ -787,8 +793,10 @@ class AuthService:
             })
             await self.session.commit()
             await self.session.refresh(user)
+            if is_synthetic_email(user.email):
+                await ensure_email_setup_notification(self.session, str(user.id), user.email)
+                await self.session.commit()
         elif any(v and str(v).strip() for v in (first_name, last_name, contact_email, password)):
-            from modules.users.profile_sync import sync_customer_profile_from_contact
             full_supplied = " ".join(p for p in ((first_name or "").strip(), (last_name or "").strip()) if p)
             await sync_customer_profile_from_contact(
                 self.session,
@@ -802,8 +810,13 @@ class AuthService:
                     {"uid": str(user.id)},
                 )
                 user.password_hash = self.get_password_hash(password)
+            if is_synthetic_email(user.email):
+                await ensure_email_setup_notification(self.session, str(user.id), user.email)
             await self.session.commit()
             await self.session.refresh(user)
+        elif is_synthetic_email(user.email):
+            await ensure_email_setup_notification(self.session, str(user.id), user.email)
+            await self.session.commit()
 
         if getattr(user, "suspended", False):
             reason = (user.suspension_reason or "policy violation").strip()

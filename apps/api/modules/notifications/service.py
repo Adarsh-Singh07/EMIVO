@@ -34,6 +34,8 @@ IN_APP: dict[str, tuple[str, str]] = {
     "return.pickup_scheduled": ("Pickup scheduled", "Pickup scheduled for return {return_number} ({order_number})."),
     "return.rejected": ("Return update", "Return {return_number} for order {order_number} could not be approved."),
     "return.refunded": ("Return refunded", "Refund for return {return_number} ({order_number}) has been processed."),
+    "stock_alert.subscribed": ("Restock alert active", "We'll alert you on WhatsApp & email when {product_name} is back in stock."),
+    "product.back_in_stock": ("Back in stock", "{product_name} is available again on ELEKTRIX."),
 }
 
 
@@ -178,16 +180,26 @@ class NotificationService:
         # 3. In-app
         if event_type in IN_APP and user_id:
             title_tpl, body_tpl = IN_APP[event_type]
+            notif_link = (
+                f"/product/{payload['slug']}"
+                if event_type in ("stock_alert.subscribed", "product.back_in_stock") and payload.get("slug")
+                else "/account/orders"
+            )
+            notif_data = (
+                {"product_id": payload.get("product_id")}
+                if event_type in ("stock_alert.subscribed", "product.back_in_stock")
+                else {
+                    "order_id": payload.get("order_id"),
+                    **({"return_id": payload.get("return_id")} if payload.get("return_id") else {}),
+                }
+            )
             self.session.add(Notification(
                 user_id=str(user_id),
                 type=event_type,
                 title=title_tpl.format(**payload) if "{" in title_tpl else title_tpl,
                 body=body_tpl.format(**payload),
-                link="/account/orders",
-                data={
-                    "order_id": payload.get("order_id"),
-                    **({"return_id": payload.get("return_id")} if payload.get("return_id") else {}),
-                },
+                link=notif_link,
+                data=notif_data,
             ))
             await self.session.flush()
 
