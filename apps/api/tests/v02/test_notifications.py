@@ -180,3 +180,52 @@ async def test_synthetic_email_skipped_and_whatsapp_uses_shipping_fullname(clien
         })
         assert sent_emails == [f"meera.{suffix}@gmail.com"]
         assert wa_calls[-1]["values"]["tracking_number"] == order["order_number"]
+
+
+async def test_seller_emails_send_to_seller_and_admin_copy(client):
+    """Seller order emails go to the seller's own email plus an admin copy
+    (without duplicating when the seller's email is already admin@elektrix.in,
+    and skipping placeholder seller@elektrix.in)."""
+    from sqlalchemy import text
+    from core.database import async_session_maker
+    from modules.notifications.seller_emails import maybe_queue_seller_order_emails
+
+    products = await get_store_products(client, in_stock=True)
+    product_id = products["items"][0]["id"]
+    buyer = await register_and_login(client, 800010)
+    await add_to_cart(client, buyer, product_id, 1)
+    co = await client.post("/api/v1/orders/checkout", headers=buyer["headers"],
+                           json={"shipping_address": ADDRESS, "payment_method": "COD"})
+    assert co.status_code == 201, co.text
+    order = co.json()["order"]
+
+    async with async_session_maker() as s:
+        sid = str(uuid.uuid4())
+        await s.execute(text("""
+            INSERT INTO sellers (id, name, business_name, email, status)
+            VALUES (:id, 'Real Vendor', 'Vendor Co', 'vendor@vendorco.in', 'ACTIVE')
+        """), {"id": sid})
+        await s.execute(text("UPDATE order_items SET seller_id = :sid WHERE order_id = :oid"), {"sid": sid, "oid": order["id"]})
+        await s.flush()
+
+        queued = await maybe_queue_seller_order_emails(s, "order.shipped", {"order_id": order["id"], "order_number": order["order_number"]})
+        assert queued == 2
+        await s.flush()
+        emails = (await s.execute(text("""
+            SELECT payload->>'email' FROM outbox_events
+            WHERE type = 'seller.order.shipped' AND payload->>'order_id' = :oid
+        """), {"oid": order["id"]})).scalars().all()
+        assert set(emails) == {"vendor@vendorco.in", "admin@elektrix.in"}
+
+        # Placeholder seller@elektrix.in is never emailed; only admin@ receives it
+        await s.execute(text("UPDATE sellers SET email = 'seller@elektrix.in' WHERE id = :sid"), {"sid": sid})
+        await s.execute(text("DELETE FROM outbox_events WHERE type = 'seller.order.shipped' AND payload->>'order_id' = :oid"), {"oid": order["id"]})
+        queued2 = await maybe_queue_seller_order_emails(s, "order.shipped", {"order_id": order["id"], "order_number": order["order_number"]})
+        assert queued2 == 1
+        await s.flush()
+        emails2 = (await s.execute(text("""
+            SELECT payload->>'email' FROM outbox_events
+            WHERE type = 'seller.order.shipped' AND payload->>'order_id' = :oid
+        """), {"oid": order["id"]})).scalars().all()
+        assert emails2 == ["admin@elektrix.in"]
+        await s.rollback()

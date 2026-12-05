@@ -73,6 +73,7 @@ async def maybe_queue_seller_order_emails(session, event_type: str, payload: dic
         return 0
 
     from core.models import OutboxEvent
+    from modules.notifications.aliases import ADMIN_INBOX
 
     per_seller: dict[str, dict] = {}
     for r in seller_rows:
@@ -89,28 +90,41 @@ async def maybe_queue_seller_order_emails(session, event_type: str, payload: dic
         entry["lines_total"] += unit * qty
 
     queued = 0
+    admin_notified = False
     for sid, entry in per_seller.items():
-        if not entry["email"]:
-            logger.warning("seller %s has no email on file — %s skipped", sid, seller_event)
-            continue
-        session.add(OutboxEvent(
-            tenant_id=order_row["business_id"],
-            type=seller_event,
-            payload={
-                "email": entry["email"],
-                "business_name": entry["business_name"],
-                "seller_id": sid,
-                "order_id": str(order_id),
-                "order_number": payload.get("order_number") or order_row["order_number"],
-                "items": entry["items"],
-                "items_total": entry["lines_total"],
-                "tracking_number": payload.get("tracking_number") or order_row["tracking_number"],
-                "refund_amount": payload.get("refund_amount"),
-                "reason": payload.get("reason"),
-                "is_cod": (order_row["payment_method"] == "COD"),
-            },
-        ))
-        queued += 1
+        seller_email = (entry["email"] or "").strip()
+        if seller_email.lower() == "seller@elektrix.in":
+            logger.warning("seller %s has placeholder email seller@elektrix.in — skipping", sid)
+            seller_email = ""
+
+        recipients: list[str] = []
+        if seller_email:
+            recipients.append(seller_email)
+        if not admin_notified and (not seller_email or seller_email.lower() != ADMIN_INBOX.lower()):
+            recipients.append(ADMIN_INBOX)
+            admin_notified = True
+        elif seller_email.lower() == ADMIN_INBOX.lower():
+            admin_notified = True
+
+        for recipient in recipients:
+            session.add(OutboxEvent(
+                tenant_id=order_row["business_id"],
+                type=seller_event,
+                payload={
+                    "email": recipient,
+                    "business_name": entry["business_name"],
+                    "seller_id": sid,
+                    "order_id": str(order_id),
+                    "order_number": payload.get("order_number") or order_row["order_number"],
+                    "items": entry["items"],
+                    "items_total": entry["lines_total"],
+                    "tracking_number": payload.get("tracking_number") or order_row["tracking_number"],
+                    "refund_amount": payload.get("refund_amount"),
+                    "reason": payload.get("reason"),
+                    "is_cod": (order_row["payment_method"] == "COD"),
+                },
+            ))
+            queued += 1
     if queued:
         logger.info("queued %d seller email(s) for %s on order %s",
                     queued, seller_event, order_row["order_number"])
@@ -153,15 +167,25 @@ async def maybe_queue_seller_return_email(session, event_type: str, payload: dic
         )).scalar()
 
     from core.models import OutboxEvent
-    session.add(OutboxEvent(
-        tenant_id=str(tenant_id) if tenant_id else None,
-        type=seller_event,
-        payload={
-            **payload,
-            "email": seller_row["email"],
-            "business_name": seller_row["business_name"],
-            "seller_id": str(seller_id),
-        },
-    ))
-    logger.info("queued seller email %s for return %s", seller_event, payload.get("return_number"))
-    return 1
+    from modules.notifications.aliases import ADMIN_INBOX
+
+    seller_email = (seller_row["email"] or "").strip()
+    if seller_email.lower() == "seller@elektrix.in":
+        seller_email = ""
+    recipients = [seller_email] if seller_email else []
+    if not seller_email or seller_email.lower() != ADMIN_INBOX.lower():
+        recipients.append(ADMIN_INBOX)
+
+    for recipient in recipients:
+        session.add(OutboxEvent(
+            tenant_id=str(tenant_id) if tenant_id else None,
+            type=seller_event,
+            payload={
+                **payload,
+                "email": recipient,
+                "business_name": seller_row["business_name"],
+                "seller_id": str(seller_id),
+            },
+        ))
+    logger.info("queued %d seller email(s) %s for return %s", len(recipients), seller_event, payload.get("return_number"))
+    return len(recipients)

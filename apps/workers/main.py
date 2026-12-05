@@ -140,6 +140,7 @@ async def cart_reminders(ctx) -> int:
     """
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from core.database import engine
     from core.models import OutboxEvent
 
@@ -415,6 +416,7 @@ async def flash_sale_sync(ctx) -> int:
     immediate stock release on cancel, so it must track the window even if
     the window was edited after the fact."""
     from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from core.database import engine
 
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -450,6 +452,7 @@ async def weekly_digest(ctx) -> int:
     """Monday-morning business digest to the admin@ inbox: last-7-day orders,
     revenue, new customers, abandoned-cart value and low-stock count."""
     from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from core.database import engine
     from core.models import OutboxEvent
     from modules.notifications.aliases import ADMIN_INBOX
