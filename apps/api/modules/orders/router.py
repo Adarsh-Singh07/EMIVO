@@ -219,6 +219,32 @@ async def update_fulfillment_details(
     return data
 
 
+def _parse_invoice_actor(raw_token: Optional[str]) -> tuple[bool, Optional[str], Optional[str]]:
+    """Decode Bearer / ?token= JWT for invoice routes; reject expired or invalid tokens with 401."""
+    if not raw_token:
+        return False, None, None
+    try:
+        payload = jwt.decode(
+            raw_token,
+            settings.jwt_secret.get_secret_value(),
+            algorithms=[settings.jwt_algorithm],
+        )
+    except JWTError:
+        raise DomainException(
+            "Session expired. Please sign in again to download your invoice.",
+            code="UNAUTHORIZED",
+            status_code=401,
+        )
+    roles = payload.get("roles", []) or []
+    is_staff = any(r in STAFF_ROLES for r in roles)
+    seller_id = (
+        payload.get("seller_id") or payload.get("sub")
+        if ("seller" in roles or payload.get("seller_id"))
+        else None
+    )
+    return is_staff, seller_id, payload.get("sub")
+
+
 @router.get("/{order_id}/invoice", response_class=HTMLResponse)
 async def get_order_invoice_html(
     order_id: str,
@@ -228,25 +254,7 @@ async def get_order_invoice_html(
 ) -> Any:
     """Download/view official Tax Invoice HTML (print-ready) for delivered orders."""
     raw_token = token or (credentials.credentials if credentials else None)
-    is_staff = False
-    seller_id = None
-    token_user_id = None
-
-    if raw_token:
-        try:
-            payload = jwt.decode(
-                raw_token,
-                settings.jwt_secret.get_secret_value(),
-                algorithms=[settings.jwt_algorithm],
-            )
-            roles = payload.get("roles", []) or []
-            if any(r in STAFF_ROLES for r in roles):
-                is_staff = True
-            if "seller" in roles or payload.get("seller_id"):
-                seller_id = payload.get("seller_id") or payload.get("sub")
-            token_user_id = payload.get("sub")
-        except Exception:
-            pass
+    is_staff, seller_id, token_user_id = _parse_invoice_actor(raw_token)
 
     html = await OrderService(session).get_order_invoice_html(
         order_id=order_id,
@@ -266,25 +274,7 @@ async def get_order_invoice_data(
 ) -> Any:
     """Get structured tax invoice data for frontend display."""
     raw_token = token or (credentials.credentials if credentials else None)
-    is_staff = False
-    seller_id = None
-    token_user_id = None
-
-    if raw_token:
-        try:
-            payload = jwt.decode(
-                raw_token,
-                settings.jwt_secret.get_secret_value(),
-                algorithms=[settings.jwt_algorithm],
-            )
-            roles = payload.get("roles", []) or []
-            if any(r in STAFF_ROLES for r in roles):
-                is_staff = True
-            if "seller" in roles or payload.get("seller_id"):
-                seller_id = payload.get("seller_id") or payload.get("sub")
-            token_user_id = payload.get("sub")
-        except Exception:
-            pass
+    is_staff, seller_id, token_user_id = _parse_invoice_actor(raw_token)
 
     order = await OrderService(session).get_order(order_id)
     if not is_staff and not seller_id and token_user_id and str(order.user_id) != str(token_user_id):

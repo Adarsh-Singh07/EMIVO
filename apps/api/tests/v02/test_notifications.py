@@ -330,3 +330,57 @@ async def test_phone_otp_missing_email_notified_and_cleared_on_profile_update(cl
     n2 = await client.get("/api/v1/notifications?unread_only=true", headers=headers)
     assert n2.status_code == 200
     assert not any(i["type"] == "account.email_required" for i in n2.json()["items"])
+
+
+async def test_customer_invoice_download_and_expired_token_401(client):
+    from conftest import admin_login
+
+    buyer = await register_and_login(client, 800095)
+    products = await get_store_products(client, in_stock=True)
+    await add_to_cart(client, buyer, products["items"][0]["id"], 1)
+    r_order = await client.post(
+        "/api/v1/orders/checkout",
+        headers=buyer["headers"],
+        json={"shipping_address": ADDRESS, "payment_method": "COD"},
+    )
+    assert r_order.status_code == 201, r_order.text
+    order_id = r_order.json()["order"]["id"]
+
+    # Staff advances order to DELIVERED cleanly so invoice is unlocked
+    staff = await admin_login(client)
+    for st in ("CONFIRMED", "PROCESSING", "PACKED", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"):
+        upd = await client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            headers=staff,
+            json={"status": st},
+        )
+        assert upd.status_code == 200, upd.text
+
+    # Customer Bearer token (what Storefront cookies hold) returns 200 HTML tax invoice
+    r_cust = await client.get(f"/api/v1/orders/{order_id}/invoice", headers=buyer["headers"])
+    assert r_cust.status_code == 200, r_cust.text
+    assert "TAX INVOICE" in r_cust.text.upper()
+
+    # Invalid/expired customer token returns 401 so client refreshes, instead of bogus 404
+    r_bad = await client.get(
+        f"/api/v1/orders/{order_id}/invoice",
+        headers={"Authorization": "Bearer invalid.expired.jwt"},
+    )
+    assert r_bad.status_code == 401, r_bad.text
+
+
+async def test_whatsapp_out_for_delivery_template_components():
+    from modules.notifications.whatsapp import build_template_components
+
+    comps = build_template_components(
+        "order.out_for_delivery",
+        {
+            "customer_name": "Puja",
+            "order_number": "ELK-261204-9D7791",
+            "tracking_number": "AWB123456",
+        },
+    )
+    assert comps["body_1"]["value"] == "Puja"
+    assert comps["body_2"]["value"] == "ELK-261204-9D7791"
+    assert comps["body_3"]["value"] == "AWB123456"
+    assert comps["button_1"]["value"] == "ELK-261204-9D7791"

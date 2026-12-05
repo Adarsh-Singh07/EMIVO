@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { storeApi, type OrderV2, type ReturnRequestItem, type ReturnReason } from "@/lib/store-api";
+import { openOrderInvoice } from "@/lib/invoice";
 import { inr, formatDate } from "@/lib/format";
 import { toast } from "sonner";
 import PaymentRetryActions from "@/components/site/PaymentRetryActions";
@@ -498,11 +499,12 @@ function OrderDetail({
     withinReturnWindow &&
     eligibleReturnItems.length > 0;
 
-  const handleDownloadInvoice = () => {
-    const token = typeof window !== "undefined" ? localStorage.getItem("token") || localStorage.getItem("access_token") : null;
-    const base = process.env.NEXT_PUBLIC_API_URL || "https://api.elektrix.in/api/v1";
-    const url = `${base}/orders/${order.id}/invoice${token ? `?token=${encodeURIComponent(token)}` : ""}`;
-    window.open(url, "_blank");
+  const handleDownloadInvoice = async () => {
+    try {
+      await openOrderInvoice(order.id, order.order_number);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not open tax invoice");
+    }
   };
 
   // Product cards: fetch each ordered product's live listing for its image

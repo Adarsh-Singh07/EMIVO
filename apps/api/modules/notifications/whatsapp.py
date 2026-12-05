@@ -127,11 +127,50 @@ class Msg91WhatsAppProvider:
 
     API_URL = "https://control.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/"
     SESSION_API_URL = "https://control.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/"
+    TEMPLATE_LIST_URL = "https://control.msg91.com/api/v5/whatsapp/get-template-client"
+    _TEMPLATE_CACHE_TTL = 600.0
+    _approved_cache: Dict[str, tuple[float, set[str]]] = {}
 
     def __init__(self, auth_key: str, from_number: str, templates: Dict[str, str]):
         self._auth_key = auth_key
         self._from = from_number
         self._templates = templates  # event_type -> approved template name
+
+    async def _is_template_approved(self, client: httpx.AsyncClient, template_name: str) -> bool:
+        """Verify template is approved in MSG91 for language 'en' (cached 10m) so
+        pending/unapproved templates never trigger 132001 alert failures."""
+        if settings.is_test:
+            return True
+        import time
+
+        now = time.monotonic()
+        cached = self._approved_cache.get(self._from)
+        if cached and (now - cached[0]) < self._TEMPLATE_CACHE_TTL:
+            return template_name in cached[1]
+        try:
+            resp = await client.get(
+                f"{self.TEMPLATE_LIST_URL}/{self._from}",
+                headers={"authkey": self._auth_key, "accept": "application/json"},
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
+                return True  # don't block sends if metadata lookup is temporarily down
+            data = resp.json()
+            approved: set[str] = set()
+            for item in (data.get("data") if isinstance(data, dict) else []) or []:
+                name = str(item.get("name") or "").strip()
+                langs = item.get("languages") or []
+                if any(
+                    str(l.get("language") or "").lower() == "en"
+                    and str(l.get("status") or "").lower() == "approved"
+                    for l in langs
+                ):
+                    approved.add(name)
+            self._approved_cache[self._from] = (now, approved)
+            return template_name in approved
+        except Exception as exc:
+            logger.debug("whatsapp template cache refresh skipped: %s", exc)
+            return True
 
     async def send_session_message(self, to_phone: str, text_content: str) -> bool:
         """Send free-form text message during active 24-hour customer service window."""
@@ -198,6 +237,13 @@ class Msg91WhatsAppProvider:
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
+                if not await self._is_template_approved(client, template_name):
+                    logger.warning(
+                        "whatsapp skipped for %s: template '%s' is not approved in en on MSG91",
+                        event_type,
+                        template_name,
+                    )
+                    return False
                 resp = await client.post(
                     self.API_URL,
                     json=payload,
@@ -210,6 +256,8 @@ class Msg91WhatsAppProvider:
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             status_val = str(data.get("status", "")).strip().lower()
             if data.get("hasError") is True or status_val in ("fail", "error", "failed"):
+                if "132001" in resp.text:
+                    self._approved_cache.pop(self._from, None)
                 logger.error("whatsapp msg91 error: %s", resp.text[:300])
                 return False
             logger.info("whatsapp msg91 sent successfully: request_id=%s", data.get("request_id"))

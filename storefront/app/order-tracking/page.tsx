@@ -4,6 +4,7 @@ import { useEffect, useState, Suspense, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import { Search, Package, CheckCircle2, ChevronRight, MapPin, Clock, ExternalLink, Truck } from "lucide-react";
 import { storeApi, type OrderV2 } from "@/lib/store-api";
+import { openOrderInvoice } from "@/lib/invoice";
 import { useAuth } from "@/lib/auth-context";
 import { toast } from "sonner";
 import Link from "next/link";
@@ -38,7 +39,7 @@ function OrderTrackingContent() {
   const [searched, setSearched] = useState(false);
   const [error, setError] = useState("");
 
-  const urlOrderNumber = searchParams.get("orderId") || "";
+  const urlOrderNumber = searchParams.get("orderId") || searchParams.get("order") || "";
 
   const fetchOrder = useCallback(async (orderNumber: string) => {
     if (!orderNumber.trim()) return;
@@ -66,11 +67,12 @@ function OrderTrackingContent() {
     }
   }, []);
 
-  const handleDownloadInvoice = (orderId: string) => {
-    const token = typeof window !== "undefined" ? localStorage.getItem("token") || localStorage.getItem("access_token") : null;
-    const base = process.env.NEXT_PUBLIC_API_URL || "https://api.elektrix.in/api/v1";
-    const url = `${base}/orders/${orderId}/invoice${token ? `?token=${encodeURIComponent(token)}` : ""}`;
-    window.open(url, "_blank");
+  const handleDownloadInvoice = async (orderId: string, orderNumber?: string) => {
+    try {
+      await openOrderInvoice(orderId, orderNumber);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not open tax invoice");
+    }
   };
 
   useEffect(() => {
@@ -245,7 +247,7 @@ function OrderTrackingContent() {
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => handleDownloadInvoice(order.id)}
+                  onClick={() => handleDownloadInvoice(order.id, order.order_number)}
                   className="h-10 px-5 inline-flex items-center gap-2 rounded-full bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors shadow-sm cursor-pointer"
                 >
                   Download Tax Invoice
