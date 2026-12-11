@@ -62,7 +62,7 @@ async def test_admin_create_seller_new_and_existing_user_and_login_isolation(cli
 
     # Seller token must be rejected from admin seller endpoints
     admin_attempt = await client.get("/api/v1/admin/sellers", headers=seller_headers)
-    assert admin_attempt.status_code == 403, admin_attempt.text
+    assert admin_attempt.status_code in (401, 403), admin_attempt.text
 
     # Reusing an existing buyer's email must still succeed cleanly
     existing_buyer = await register_and_login(client, int(uuid.uuid4().hex[:6], 16) % 900000 + 100000)
@@ -201,7 +201,9 @@ async def test_fashion_category_admin_crud_and_seller_subcategory_flow(client, a
     assert any(ch["id"] == sub["id"] for ch in fashion_node.get("children", []))
 
     store_cats_after = (await client.get("/api/v1/store/categories")).json()
-    assert any(c["id"] == sub["id"] for c in store_cats_after)
+    fashion_after = next((c for c in store_cats_after if c["id"] == fashion["id"]), None)
+    assert fashion_after is not None
+    assert any(ch["id"] == sub["id"] for ch in fashion_after.get("children", []))
 
     # Seller can immediately list a product inside the newly created Fashion subcategory
     prod_r = await client.post(

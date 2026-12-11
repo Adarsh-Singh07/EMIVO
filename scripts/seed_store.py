@@ -56,6 +56,7 @@ CATEGORIES = [
         ("Keyboards & Mice", "keyboards-mice"),
         ("Laptop Accessories", "laptop-accessories"),
     ]),
+    ("Fashion", "fashion", []),
 ]
 
 U = "https://images.unsplash.com/{}?auto=format&fit=crop&w=900&q=80"

@@ -2762,31 +2762,40 @@ class SellerService:
         )
         self.session.add(seller)
 
-        # Notify Admin via in-app notification center
+        # Notify Admin via in-app notification center (isolated savepoint so optional
+        # notification lookup failures can never abort the outer seller application tx).
         try:
             from modules.notifications.models import Notification
-            admin_rows = (await self.session.execute(
-                text("SELECT id FROM users WHERE email = 'admin@elektrix.in' OR role IN ('ADMIN', 'platform_admin', 'STAFF')")
-            )).fetchall()
-            for row in admin_rows:
-                admin_uid = str(row[0])
-                self.session.add(
-                    Notification(
-                        id=str(uuid.uuid4()),
-                        user_id=admin_uid,
-                        type="SELLER_APPLICATION",
-                        title=f"New Seller Application: {data.business_name}",
-                        body=f"{data.name} applied to sell on ELEKTRIX ({data.city}, {data.phone}). Review and approve in Admin Portal.",
-                        link="/sellers",
-                        data={
-                            "seller_id": sid,
-                            "business_name": data.business_name,
-                            "email": norm_email,
-                            "phone": data.phone,
-                            "category": data.category,
-                        },
+            async with self.session.begin_nested():
+                admin_rows = (await self.session.execute(
+                    text("""
+                        SELECT DISTINCT u.id
+                        FROM users u
+                        LEFT JOIN business_members bm ON bm.user_id = u.id
+                        LEFT JOIN businesses b ON b.id = bm.business_id
+                        WHERE lower(u.email) = 'admin@elektrix.in'
+                           OR (COALESCE(b.is_seller, false) = false AND bm.role IN ('owner', 'platform_admin', 'staff'))
+                    """)
+                )).fetchall()
+                for row in admin_rows:
+                    admin_uid = str(row[0])
+                    self.session.add(
+                        Notification(
+                            id=str(uuid.uuid4()),
+                            user_id=admin_uid,
+                            type="SELLER_APPLICATION",
+                            title=f"New Seller Application: {data.business_name}",
+                            body=f"{data.name} applied to sell on ELEKTRIX ({data.city}, {data.phone}). Review and approve in Admin Portal.",
+                            link="/sellers",
+                            data={
+                                "seller_id": sid,
+                                "business_name": data.business_name,
+                                "email": norm_email,
+                                "phone": data.phone,
+                                "category": data.category,
+                            },
+                        )
                     )
-                )
         except Exception as notif_err:
             logger.warning("Could not create in-app admin notification: %s", notif_err)
 
