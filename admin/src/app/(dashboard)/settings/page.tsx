@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useEffect, useCallback } from"react";
 import { Settings, Save, Loader2, RefreshCw, AlertCircle, Shield, Globe, Truck, Banknote, Megaphone, Zap, CreditCard, Check, X } from"lucide-react";
 import { toast } from"sonner";
@@ -393,8 +394,10 @@ export default function SettingsPage() {
  <Zap className="h-4 w-4 text-neutral-500" /> Default Payment Gateway
  </span>
  <p className="text-xs text-neutral-500 -mt-2">
- Customers always pay through this gateway — there is no choice at checkout.
- Changing it takes effect on the next payment.
+ Customers pay through this default gateway unless a category override is set.{" "}
+ <Link href="/payment-gateways" className="font-semibold text-neutral-900 underline underline-offset-2">
+ Configure per-category gateways (e.g. Easebuzz for Fashion) &rarr;
+ </Link>
  </p>
  <div className="grid gap-3 sm:grid-cols-2">
  {([

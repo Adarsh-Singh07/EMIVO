@@ -64,6 +64,31 @@ async def test_admin_create_seller_new_and_existing_user_and_login_isolation(cli
     admin_attempt = await client.get("/api/v1/admin/sellers", headers=seller_headers)
     assert admin_attempt.status_code in (401, 403), admin_attempt.text
 
+    # Seller must NEVER appear in admin team list or hold owner/platform_admin role
+    team_r = await client.get("/api/v1/admin/users?team_only=true&page=1&page_size=100", headers=admin)
+    assert team_r.status_code == 200, team_r.text
+    team_emails = [u["email"].lower() for u in team_r.json().get("items", [])]
+    assert payload1["email"].lower() not in team_emails
+
+    users_search_r = await client.get(f"/api/v1/admin/users?q={payload1['email']}", headers=admin)
+    assert users_search_r.status_code == 200, users_search_r.text
+    for u in users_search_r.json().get("items", []):
+        if u["email"].lower() == payload1["email"].lower():
+            assert not any(role in ("owner", "platform_admin", "staff") for role in u.get("roles", []))
+
+    # Even if seller logs in on main /auth/login, they must NOT receive admin/owner privileges
+    main_login_r = await client.post(
+        "/api/v1/auth/login",
+        json={"email": payload1["email"], "password": created["generated_password"]},
+    )
+    assert main_login_r.status_code == 200, main_login_r.text
+    main_token = main_login_r.json()["access_token"]
+    main_admin_attempt = await client.get(
+        "/api/v1/admin/users",
+        headers={"Authorization": f"Bearer {main_token}"},
+    )
+    assert main_admin_attempt.status_code == 403, main_admin_attempt.text
+
     # Reusing an existing buyer's email must still succeed cleanly
     existing_buyer = await register_and_login(client, int(uuid.uuid4().hex[:6], 16) % 900000 + 100000)
     tag2 = uuid.uuid4().hex[:6]

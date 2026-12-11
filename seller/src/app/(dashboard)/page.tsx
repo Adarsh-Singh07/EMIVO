@@ -162,7 +162,7 @@ export default function SellerDashboardPage() {
  <p className="mt-2 text-xl font-semibold tracking-tight text-neutral-900">
  {(() => {
  const s = authStorage.getSeller() as any;
- return (s?.rating && s?.rating_count > 0) ?`${Number(s.rating).toFixed(1)} / 5.0`:"New Seller";
+ return (s?.rating && s?.rating_count > 0) ?`${Number(s.rating).toFixed(1)} / 5.0`:"Verified Seller";
  })()}
  </p>
  <p className="mt-0.5 text-xs text-neutral-500 font-medium">

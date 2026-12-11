@@ -44,6 +44,7 @@ class RoleType:
     PLATFORM_ADMIN = "platform_admin"
     OWNER = "owner"
     STAFF = "staff"
+    SELLER = "seller"
     CUSTOMER = "customer"
 
 

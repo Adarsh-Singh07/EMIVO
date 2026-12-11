@@ -147,3 +147,94 @@ async def test_unavailable_requested_gateway_503s_when_nothing_configured(
     )
     assert r.status_code == 503, r.text
     assert r.json()["code"] == "PROVIDER_UNAVAILABLE"
+
+
+async def test_admin_category_gateways_validation_and_resolution(client, admin, monkeypatch):
+    # Invalid gateway in category_gateways is rejected at schema level
+    r = await client.put(
+        "/api/v1/admin/store-settings",
+        headers=admin,
+        json={"category_gateways": {"fashion": "stripe"}},
+    )
+    assert r.status_code == 422, r.text
+
+    # Save Cashfree default + Fashion -> Easebuzz override
+    r = await client.put(
+        "/api/v1/admin/store-settings",
+        headers=admin,
+        json={"default_gateway": "cashfree", "category_gateways": {"fashion": "easebuzz"}},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["default_gateway"] == "cashfree"
+    assert r.json()["category_gateways"] == {"fashion": "easebuzz"}
+
+    # Storefront config reports category_gateways when keys are present
+    cfg = (await client.get("/api/v1/store/config")).json()
+    if cfg.get("easebuzz_available"):
+        assert cfg["category_gateways"].get("fashion") == "easebuzz"
+
+    # Resolve gateway for a Fashion subcategory product vs Electronics product
+    cats = (await client.get("/api/v1/store/categories")).json()
+    fashion = next(c for c in cats if c["slug"] == "fashion")
+    tag = uuid.uuid4().hex[:6]
+
+    sub_r = await client.post(
+        "/api/v1/products/categories",
+        headers=admin,
+        json={"name": f"Womens Kurtis {tag}", "parent_id": fashion["id"]},
+    )
+    assert sub_r.status_code == 201, sub_r.text
+    sub_cat = sub_r.json()
+
+    prod_r = await client.post(
+        "/api/v1/products",
+        headers=admin,
+        json={
+            "name": f"Silk Kurti {tag}",
+            "price": 149900,
+            "mrp": 199900,
+            "category_id": sub_cat["id"],
+            "brand": "Elektrix",
+        },
+    )
+    assert prod_r.status_code in (200, 201), prod_r.text
+    fashion_pid = prod_r.json()["id"]
+
+    audio_prods = await get_store_products(client, category="audio", page_size=1)
+    audio_pid = audio_prods["items"][0]["id"]
+
+    # Force configured + prod payment_provider for deterministic HTTP /resolve-gateway test
+    from core.config import settings
+    from modules.payments import service as pay_service
+
+    monkeypatch.setattr(settings, "payment_provider", "cashfree")
+    monkeypatch.setattr(pay_service, "_provider_configured", lambda name: name in ("cashfree", "easebuzz"))
+
+    res_fashion = await client.get(f"/api/v1/store/resolve-gateway?product_ids={fashion_pid}")
+    assert res_fashion.status_code == 200, res_fashion.text
+    assert res_fashion.json()["gateway"] == "easebuzz"
+    assert res_fashion.json()["reason"] == "category"
+    assert res_fashion.json()["matched_category"] == "fashion"
+
+    res_audio = await client.get(f"/api/v1/store/resolve-gateway?product_ids={audio_pid}")
+    assert res_audio.status_code == 200, res_audio.text
+    assert res_audio.json()["gateway"] == "cashfree"
+    assert res_audio.json()["reason"] == "default"
+
+    # Admin can switch Electronics/Audio to Easebuzz too and back cleanly
+    r_upd = await client.put(
+        "/api/v1/admin/store-settings",
+        headers=admin,
+        json={"category_gateways": {"fashion": "easebuzz", "audio": "easebuzz"}},
+    )
+    assert r_upd.status_code == 200, r_upd.text
+    res_audio2 = await client.get(f"/api/v1/store/resolve-gateway?product_ids={audio_pid}")
+    assert res_audio2.status_code == 200, res_audio2.text
+    assert res_audio2.json()["gateway"] == "easebuzz"
+
+    # Restore clean defaults in test DB
+    await client.put(
+        "/api/v1/admin/store-settings",
+        headers=admin,
+        json={"default_gateway": None, "category_gateways": {"fashion": "easebuzz"}},
+    )

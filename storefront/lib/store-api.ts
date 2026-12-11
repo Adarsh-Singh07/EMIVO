@@ -418,6 +418,8 @@ export interface StoreConfig {
   /** Effective default gateway customers pay through (no chooser): "cashfree" | "easebuzz". */
   default_gateway?: string;
   default_gateway_available?: boolean;
+  /** Per-category gateway overrides: { fashion: "easebuzz", ... }. */
+  category_gateways?: Record<string, string>;
   /** Per-gateway availability (admin status display + fallback). */
   easebuzz_available?: boolean;
   cashfree_available?: boolean;
@@ -941,6 +943,15 @@ export const storeApi = {
 
   getStoreConfig(): Promise<StoreConfig> {
     return fetchApi<StoreConfig>("/store/config");
+  },
+
+  resolveGateway(productIds: string[]): Promise<{
+    gateway: string | null;
+    reason: "category" | "default";
+    matched_category: string | null;
+  }> {
+    const q = encodeURIComponent(productIds.filter(Boolean).join(","));
+    return fetchApi(`/store/resolve-gateway?product_ids=${q}`);
   },
 };
 

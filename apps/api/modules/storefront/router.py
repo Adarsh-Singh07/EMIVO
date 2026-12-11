@@ -144,12 +144,19 @@ async def store_config(session: AsyncSession = Depends(optional_db_context)):
             default_gateway = cand
             break
 
+    cat_map = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (db_cfg.get("category_gateways") or {}).items()
+        if str(v).strip().lower() in configured_map and configured_map[str(v).strip().lower()]
+    }
+
     return {
         "online_payment_available": cashfree_configured or easebuzz_configured,
         "payment_provider": settings.payment_provider,
         # Effective default gateway (admin choice > env > any configured).
         "default_gateway": default_gateway,
         "default_gateway_available": default_gateway is not None,
+        "category_gateways": cat_map,
         # Per-gateway availability (admin status display + fallback logic).
         "easebuzz_available": easebuzz_configured,
         "cashfree_available": cashfree_configured,
@@ -174,6 +181,25 @@ async def store_config(session: AsyncSession = Depends(optional_db_context)):
         "hero_slides": db_cfg.get("hero_slides", []),
         "promo_tiles": db_cfg.get("promo_tiles", []),
         "category_pages": db_cfg.get("category_pages", {}),
+    }
+
+
+@router.get("/resolve-gateway")
+async def resolve_store_gateway(
+    product_ids: Optional[str] = Query(None),
+    session: AsyncSession = Depends(optional_db_context),
+):
+    """Resolve the active payment gateway for product IDs using category
+    overrides (e.g. Fashion -> Easebuzz) and store default."""
+    from modules.payments.service import PaymentService
+
+    pids = [p.strip() for p in (product_ids or "").split(",") if p.strip()]
+    svc = PaymentService(session)
+    gw, matched_cat = await svc.resolve_gateway_for_products(pids)
+    return {
+        "gateway": None if gw == "mock" else gw,
+        "reason": "category" if matched_cat else "default",
+        "matched_category": matched_cat,
     }
 
 @router.get("/shipping-estimate")

@@ -167,8 +167,8 @@ function TeamManagement() {
  const loadAdmins = useCallback(async () => {
  try {
  setLoading(true);
- const res = await apiClient.get<any>("/admin/users?page=1&page_size=100");
- // Filter only users with admin or owner roles
+ const res = await apiClient.get<any>("/admin/users?team_only=true&page=1&page_size=100");
+ // Filter only users with platform admin or owner roles
  const team = (res.items || []).filter((u: any) => u.roles && (u.roles.includes("admin") || u.roles.includes("owner") || u.roles.includes("staff") || u.roles.includes("platform_admin")));
  setAdmins(team);
  } catch (err) {

@@ -1,7 +1,7 @@
 from fastapi import Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from typing import Optional, List, Callable
 from jose import jwt, JWTError
 
@@ -140,10 +140,15 @@ async def set_db_context(
     business_id = current_user._token_payload.get("business_id")
 
     if not business_id:
-        # Fall back to the user's first active membership (staff/owners)
+        # Fall back to the user's first active non-seller business membership (staff/owners)
+        from modules.businesses.models import Business
         stmt = (
             select(BusinessMember.business_id)
-            .where(BusinessMember.user_id == current_user.id)
+            .join(Business, Business.id == BusinessMember.business_id)
+            .where(
+                BusinessMember.user_id == current_user.id,
+                func.coalesce(Business.is_seller, False) == False,
+            )
             .order_by(BusinessMember.created_at)
             .limit(1)
         )

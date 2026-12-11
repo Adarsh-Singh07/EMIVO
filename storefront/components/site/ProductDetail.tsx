@@ -530,8 +530,8 @@ export default function ProductDetail({
                       {(selectedSeller ? selectedSeller.rating : (product.sellerRating ?? 0)).toFixed(1)}
                     </span>
                   ) : (
-                    <span className="px-1.5 py-0.5 rounded-md bg-neutral-100 text-neutral-600 font-medium text-[11px]">
-                      New Seller
+                    <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium text-[11px]">
+                      Verified Seller
                     </span>
                   )}
                 </button>
@@ -1042,8 +1042,8 @@ export default function ProductDetail({
                               {s.rating.toFixed(1)}
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600 font-medium text-[10px]">
-                              New Seller
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium text-[10px]">
+                              Verified Seller
                             </span>
                           )}
                           {idx === 0 && (

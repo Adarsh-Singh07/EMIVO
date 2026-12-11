@@ -480,7 +480,7 @@ export default function AdminSellersPage() {
  <Star className={`w-3 h-3 ${hasReviews ?"fill-amber-400 text-neutral-400" :"text-neutral-400"}`} /> Rating
  </div>
  <div className="text-xs font-semibold text-neutral-900 mt-1">
- {hasReviews ?`${seller.rating.toFixed(1)}`:"New Seller"}
+ {hasReviews ?`${seller.rating.toFixed(1)}`:"Verified Seller"}
  </div>
  </div>
  </div>

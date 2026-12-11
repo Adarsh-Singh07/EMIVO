@@ -2620,15 +2620,21 @@ class SellerService:
                 "settings": biz_settings,
             })
 
-        bm_exists = (await self.session.execute(
-            text("SELECT id FROM business_members WHERE business_id = :bid AND user_id = :uid LIMIT 1"),
+        bm_row = (await self.session.execute(
+            text("SELECT id, role FROM business_members WHERE business_id = :bid AND user_id = :uid LIMIT 1"),
             {"bid": seller_id, "uid": uid},
-        )).scalar()
-        if not bm_exists:
+        )).fetchone()
+        if not bm_row:
             await self.session.execute(text("""
                 INSERT INTO business_members (id, business_id, user_id, role)
-                VALUES (:id, :bid, :uid, 'owner')
+                VALUES (:id, :bid, :uid, 'seller')
             """), {"id": str(uuid.uuid4()), "bid": seller_id, "uid": uid})
+        elif bm_row[1] == "owner":
+            # Keep seller business memberships distinct from platform admin roles.
+            await self.session.execute(
+                text("UPDATE business_members SET role = 'seller', updated_at = now() WHERE id = :id"),
+                {"id": bm_row[0]},
+            )
         return uid
 
     async def create_seller_by_admin(self, data: SellerCreateAdmin) -> Dict[str, Any]:

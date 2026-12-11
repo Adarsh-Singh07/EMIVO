@@ -159,6 +159,92 @@ class PaymentService:
                     return cand
         return env_default  # "mock" in dev/test when nothing is configured
 
+    async def resolve_gateway_for_products(
+        self, product_ids: list[str]
+    ) -> tuple[str, Optional[str]]:
+        """Resolve payment gateway for a list of product IDs using per-category
+        overrides first, then the store's _default_gateway()."""
+        cat_map: dict[str, str] = {}
+        try:
+            from core.store import get_store_settings
+            cfg = await get_store_settings(self.db)
+            raw_map = cfg.get("category_gateways") or {}
+            cat_map = {
+                str(k).strip().lower(): str(v).strip().lower()
+                for k, v in raw_map.items()
+                if k and str(v).strip().lower() in ("cashfree", "easebuzz")
+            }
+        except Exception:
+            cat_map = {}
+
+        # Respect explicit PAYMENT_PROVIDER=mock in dev/CI unless an admin default
+        # or explicit per-category rule has been saved in business_settings.
+        env_default = (settings.payment_provider or "mock").lower()
+        default_gw = await self._default_gateway()
+        if env_default == "mock" and default_gw == "mock":
+            # Only apply category overrides in mock-env if explicitly stored in DB
+            has_db_cat_rules = False
+            try:
+                from core.store import get_store_business_id
+                store_id = await get_store_business_id(self.db)
+                raw_cfg = (await self.db.execute(
+                    text("SELECT config->'store'->'category_gateways' FROM business_settings WHERE business_id = :bid"),
+                    {"bid": store_id},
+                )).scalar()
+                has_db_cat_rules = raw_cfg is not None
+            except Exception:
+                has_db_cat_rules = False
+            if not has_db_cat_rules:
+                return "mock", None
+
+        clean_pids = [str(p).strip() for p in product_ids if p and str(p).strip()]
+        if cat_map and clean_pids:
+            rows = (
+                await self.db.execute(
+                    text("""
+                        SELECT lower(c.slug) AS cat_slug,
+                               lower(p1.slug) AS parent_slug,
+                               lower(p2.slug) AS grandparent_slug
+                        FROM products pr
+                        LEFT JOIN categories c ON c.id = pr.category_id
+                        LEFT JOIN categories p1 ON p1.id = c.parent_id
+                        LEFT JOIN categories p2 ON p2.id = p1.parent_id
+                        WHERE pr.id = ANY(CAST(:pids AS text[]))
+                    """),
+                    {"pids": clean_pids},
+                )
+            ).mappings().all()
+            matched: list[tuple[str, str]] = []
+            for row in rows:
+                for col in ("cat_slug", "parent_slug", "grandparent_slug"):
+                    slug = (row.get(col) or "").strip().lower()
+                    if slug and slug in cat_map:
+                        gw = cat_map[slug]
+                        if _provider_configured(gw):
+                            matched.append((gw, slug))
+                        break
+            if matched:
+                # Deterministic preference when a cart mixes overridden categories:
+                # prefer a gateway differing from default_gw (e.g. Easebuzz for Fashion).
+                for gw, slug in matched:
+                    if gw != default_gw:
+                        return gw, slug
+                return matched[0]
+
+        return default_gw, None
+
+    async def _resolve_gateway_for_order(self, order_id: str) -> str:
+        """Resolve gateway from the order's items -> categories, falling back
+        to _default_gateway()."""
+        rows = (
+            await self.db.execute(
+                text("SELECT product_id FROM order_items WHERE order_id = :oid"),
+                {"oid": str(order_id)},
+            )
+        ).scalars().all()
+        gw, _ = await self.resolve_gateway_for_products([str(r) for r in rows if r])
+        return gw
+
     # ------------------------------------------------------------------ #
     # Initiation                                                          #
     # ------------------------------------------------------------------ #
@@ -224,7 +310,7 @@ class PaymentService:
         requested_name = (
             payment_in.provider.value.lower()
             if payment_in.provider != PaymentProvider.MOCK
-            else await self._default_gateway()
+            else await self._resolve_gateway_for_order(str(order.id))
         )
         if payment_in.provider == PaymentProvider.MOCK and active:
             # No explicit gateway choice (e.g. the /pay retry page): resume the

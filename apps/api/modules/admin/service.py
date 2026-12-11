@@ -468,18 +468,42 @@ class AdminService:
         await self.session.commit()
         return await self.customer_overview(str(target.id))
 
-    async def list_users(self, q: Optional[str], page: int, page_size: int):
-        filters = ""
+    async def list_users(
+        self,
+        q: Optional[str],
+        page: int,
+        page_size: int,
+        team_only: bool = False,
+    ):
+        clauses = []
         params: dict = {"lim": page_size, "off": (page - 1) * page_size}
         if q:
-            filters = "WHERE u.email ILIKE :q OR u.first_name ILIKE :q OR u.last_name ILIKE :q"
+            clauses.append("(u.email ILIKE :q OR u.first_name ILIKE :q OR u.last_name ILIKE :q)")
             params["q"] = f"%{q}%"
+        if team_only:
+            clauses.append("""
+                EXISTS (
+                    SELECT 1 FROM business_members bm2
+                    JOIN businesses b2 ON b2.id = bm2.business_id
+                    WHERE bm2.user_id = u.id
+                      AND COALESCE(b2.is_seller, false) = false
+                      AND bm2.role IN ('owner', 'platform_admin', 'staff')
+                )
+            """)
+        filters = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # Aggregate roles ONLY from non-seller (canonical platform) businesses
+        # so marketplace sellers never inherit platform admin/owner roles here.
         rows = (await self.session.execute(text(f"""
             SELECT u.id, u.email, u.first_name, u.last_name, u.is_active, u.suspended,
                    u.suspension_reason, u.created_at,
-                   COALESCE(array_agg(DISTINCT bm.role) FILTER (WHERE bm.role IS NOT NULL), ARRAY[]::text[]) AS roles
+                   COALESCE(
+                       array_agg(DISTINCT bm.role)
+                       FILTER (WHERE bm.role IS NOT NULL AND COALESCE(b.is_seller, false) = false),
+                       ARRAY[]::text[]
+                   ) AS roles
             FROM users u
             LEFT JOIN business_members bm ON bm.user_id = u.id
+            LEFT JOIN businesses b ON b.id = bm.business_id
             {filters}
             GROUP BY u.id
             ORDER BY u.created_at DESC
@@ -531,6 +555,11 @@ class AdminService:
             "promo_tiles": fields.get("promo_tiles", current.get("promo_tiles", [])),
             "category_pages": fields.get("category_pages", current.get("category_pages", {})),
             "default_gateway": fields.get("default_gateway", current.get("default_gateway")),
+            "category_gateways": (
+                fields["category_gateways"]
+                if "category_gateways" in fields and fields["category_gateways"] is not None
+                else current.get("category_gateways", {})
+            ),
             "pickup_location": fields.get("pickup_location", current.get("pickup_location")),
         }
 

@@ -50,6 +50,12 @@ def reset_store_business_cache() -> None:
     _cached_store_business_id = None
 
 
+# Default payment gateway routing per top-level category slug.
+# All other categories fall back to the store's default_gateway ("cashfree").
+DEFAULT_CATEGORY_GATEWAYS: dict[str, str] = {
+    "fashion": "easebuzz",
+}
+
 # Default commerce rules; admin-editable overrides live in business_settings
 # config["store"] for the store business.
 DEFAULT_STORE_SETTINGS: dict = {
@@ -63,6 +69,7 @@ DEFAULT_STORE_SETTINGS: dict = {
     "announcement": None,           # header strip text
     "category_pages": {},          # {category_slug: landing-page overrides}
     "default_gateway": None,       # admin-chosen default payment gateway
+    "category_gateways": dict(DEFAULT_CATEGORY_GATEWAYS),  # {category_slug: gateway}
     "pickup_location": None,       # {name, add, city, state, pin_code, country, phone}
 }
 
@@ -107,5 +114,16 @@ async def get_store_settings(session: AsyncSession) -> dict:
         # Admin-selected default payment gateway ("cashfree" | "easebuzz" | None
         # -> fall back to env PAYMENT_PROVIDER). The storefront follows it.
         "default_gateway": store_cfg.get("default_gateway"),
+        # Per-category payment gateway overrides ({"fashion": "easebuzz", ...}).
+        # Unset -> default to Fashion on Easebuzz while all others use Cashfree.
+        "category_gateways": (
+            {
+                str(k).strip().lower(): str(v).strip().lower()
+                for k, v in store_cfg.get("category_gateways", {}).items()
+                if k and v in ("cashfree", "easebuzz")
+            }
+            if isinstance(store_cfg.get("category_gateways"), dict)
+            else dict(DEFAULT_CATEGORY_GATEWAYS)
+        ),
         "pickup_location": pickup_location,
     }

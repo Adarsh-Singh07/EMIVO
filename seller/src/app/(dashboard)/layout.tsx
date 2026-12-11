@@ -151,7 +151,7 @@ export default function SellerDashboardLayout({
                   <span>{Number(seller.rating).toFixed(1)} rating</span>
                 </>
               ) : (
-                <span className="text-neutral-500">New seller</span>
+                <span className="text-emerald-700 font-medium">Verified seller</span>
               )}
               {seller.city && <span className="text-neutral-400">· {seller.city}</span>}
             </div>

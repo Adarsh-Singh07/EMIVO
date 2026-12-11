@@ -15,6 +15,7 @@ from core.config import settings
 from core.exceptions import DomainException
 from core.redis import redis_manager
 from modules.auth.schemas import TokenResponse, UserCreate, UserLogin
+from modules.businesses.models import Business
 from modules.users.models import User, BusinessMember, RoleType
 
 logger = logging.getLogger(__name__)
@@ -174,10 +175,15 @@ class AuthService:
             )
             memberships = (
                 await self.session.execute(
-                    select(BusinessMember).where(BusinessMember.user_id == user.id)
+                    select(BusinessMember)
+                    .join(Business, Business.id == BusinessMember.business_id)
+                    .where(
+                        BusinessMember.user_id == user.id,
+                        func.coalesce(Business.is_seller, False) == False,
+                    )
                 )
             ).scalars().all()
-            is_staff = any(m.role != RoleType.CUSTOMER for m in memberships)
+            is_staff = any(m.role in (RoleType.PLATFORM_ADMIN, RoleType.OWNER, RoleType.STAFF) for m in memberships)
             if not is_staff:
                 raise DomainException(
                     "Your email is not verified yet. Use OTP sign-in with the 6-digit "
@@ -194,11 +200,19 @@ class AuthService:
             text("SELECT set_config('app.user_id', :uid, true)"), {"uid": str(user.id)}
         )
         
-        # Load user roles from database (BusinessMember)
-        stmt = select(BusinessMember).where(BusinessMember.user_id == user.id)
+        # Load platform roles from non-seller businesses only; seller shop
+        # memberships must never grant admin/owner privileges on main auth.
+        stmt = (
+            select(BusinessMember)
+            .join(Business, Business.id == BusinessMember.business_id)
+            .where(
+                BusinessMember.user_id == user.id,
+                func.coalesce(Business.is_seller, False) == False,
+            )
+        )
         result = await self.session.execute(stmt)
         memberships = result.scalars().all()
-        
+
         # Collect roles
         roles = [m.role for m in memberships]
         if not roles:

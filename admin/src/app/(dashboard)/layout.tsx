@@ -27,6 +27,7 @@ import {
   ClipboardCheck,
   ExternalLink,
   RotateCcw,
+  CreditCard,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -81,6 +82,7 @@ const NAV_SECTIONS: Array<{
   {
     label: "System",
     links: [
+      { href: "/payment-gateways", label: "Payment Gateways", icon: CreditCard },
       { href: "/settings", label: "Store Settings", icon: Settings },
       { href: "/profile", label: "Profile & Team", icon: UserCheck },
       { href: "/health", label: "System Health", icon: Activity },

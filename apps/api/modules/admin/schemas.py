@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -77,6 +77,8 @@ class StoreSettingsUpdate(BaseModel):
     # Admin-chosen default payment gateway customers pay through:
     # "cashfree" | "easebuzz" | None (None -> env PAYMENT_PROVIDER default).
     default_gateway: Optional[str] = None
+    # Per-category payment gateway overrides: { "<category_slug>": "cashfree" | "easebuzz" }
+    category_gateways: Optional[Dict[str, Optional[str]]] = None
 
     @field_validator("default_gateway")
     @classmethod
@@ -87,6 +89,28 @@ class StoreSettingsUpdate(BaseModel):
         if v not in ("cashfree", "easebuzz"):
             raise ValueError("default_gateway must be 'cashfree', 'easebuzz' or null")
         return v
+
+    @field_validator("category_gateways")
+    @classmethod
+    def _validate_category_gateways(
+        cls, v: Optional[Dict[str, Optional[str]]]
+    ) -> Optional[Dict[str, str]]:
+        if v is None:
+            return None
+        cleaned: Dict[str, str] = {}
+        for raw_slug, raw_gw in v.items():
+            slug = str(raw_slug or "").strip().lower()
+            if not slug:
+                continue
+            if raw_gw in (None, "", "default"):
+                continue
+            gw = str(raw_gw).strip().lower()
+            if gw not in ("cashfree", "easebuzz"):
+                raise ValueError(
+                    f"category_gateways['{slug}'] must be 'cashfree', 'easebuzz' or null"
+                )
+            cleaned[slug] = gw
+        return cleaned
 
 
 class StoreSettingsResponse(BaseModel):
@@ -102,6 +126,7 @@ class StoreSettingsResponse(BaseModel):
     promo_tiles: Optional[List[dict]] = None
     category_pages: Optional[dict] = None
     default_gateway: Optional[str] = None
+    category_gateways: Optional[Dict[str, str]] = None
     pickup_location: Optional[dict] = None
 
 class AdminInviteRequest(BaseModel):

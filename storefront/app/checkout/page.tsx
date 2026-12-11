@@ -496,6 +496,27 @@ function CheckoutContent() {
    *  the admin panel always agree, even before /store/config loads. */
   const [gateway, setGateway] = useState<"EASEBUZZ" | "CASHFREE">("CASHFREE");
 
+  // Resolve the effective gateway whenever the checkout line items change
+  // (e.g. Fashion orders route through Easebuzz, others through Cashfree).
+  const lineProductIds = lines.map((l) => l.product_id).filter(Boolean).join(",");
+  useEffect(() => {
+    if (!lineProductIds) return;
+    let cancelled = false;
+    storeApi
+      .resolveGateway(lineProductIds.split(","))
+      .then((res) => {
+        if (cancelled || !res?.gateway) return;
+        const resolved = res.gateway.toUpperCase();
+        if (resolved === "CASHFREE" || resolved === "EASEBUZZ") {
+          setGateway(resolved);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [lineProductIds]);
+
   // Warm the payment gateway: preconnect + preload the SDK of the gateway
   // the buyer currently has selected, so the lightbox opens fast. Swapping
   // the selection preloads the other SDK too (both stay cached).
@@ -579,7 +600,6 @@ function CheckoutContent() {
         const init = await storeApi.initiatePayment({
           order_id: order.id,
           idempotency_key: newIdempotencyKey(),
-          provider: gateway,
         });
         const co = init.checkout;
 
@@ -742,7 +762,6 @@ function CheckoutContent() {
             const init = await storeApi.initiatePayment({
               order_id: orderId,
               idempotency_key: crypto.randomUUID(),
-              provider: gateway,
             });
             // Stash whichever gateway was chosen so the /pay page can open
             // its lightbox with zero extra round-trips.

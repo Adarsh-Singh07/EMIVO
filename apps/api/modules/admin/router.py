@@ -45,11 +45,12 @@ async def activity(
 @router.get("/users", response_model=AdminUserList, dependencies=[Depends(require_staff)])
 async def list_users(
     q: Optional[str] = None,
+    team_only: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     service: AdminService = Depends(_service),
 ):
-    items, total = await service.list_users(q, page, page_size)
+    items, total = await service.list_users(q, page, page_size, team_only=team_only)
     return AdminUserList(items=items, total=total, page=page, page_size=page_size)
 
 

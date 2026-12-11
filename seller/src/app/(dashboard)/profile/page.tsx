@@ -184,7 +184,7 @@ export default function SellerProfilePage() {
  <Star className="w-3.5 h-3.5 fill-amber-500 text-neutral-500" />
  {profile.rating > 0 && (profile.rating_count || 0) > 0
  ?`${Number(profile.rating).toFixed(1)} / 5.0 Rating`
- :"New Seller"}
+ :"Verified Seller"}
  </span>
  </div>
  </div>
