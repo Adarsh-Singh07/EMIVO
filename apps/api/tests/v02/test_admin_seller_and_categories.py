@@ -219,4 +219,13 @@ async def test_fashion_category_admin_crud_and_seller_subcategory_flow(client, a
         headers=seller_headers,
     )
     assert prod_r.status_code == 201, prod_r.text
-    assert prod_r.json()["category_id"] == sub["id"]
+    created_prod = prod_r.json()
+    assert created_prod["status"] == "created"
+
+    prod_detail_r = await client.get(
+        f"/api/v1/seller/products/{created_prod['id']}",
+        headers=seller_headers,
+    )
+    assert prod_detail_r.status_code == 200, prod_detail_r.text
+    assert prod_detail_r.json()["category_id"] == sub["id"]
+    assert prod_detail_r.json()["category_name"] == sub_name
