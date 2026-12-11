@@ -16,20 +16,21 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     statements = [
-        # Seller shop memberships must carry 'seller', never 'owner', so
-        # seller owners are never displayed as platform Master Admins or
-        # granted owner privileges via general auth.
+        # Seller shop memberships must carry 'seller', never 'owner'. Note:
+        # businesses.is_seller defaults to TRUE even on the canonical ELEKTRIX
+        # store business, so distinguish seller shops via the sellers table.
         """
         UPDATE public.business_members bm
         SET role = 'seller',
             updated_at = now()
         FROM public.businesses b
         WHERE b.id = bm.business_id
-          AND COALESCE(b.is_seller, false) = true
+          AND EXISTS (SELECT 1 FROM public.sellers s WHERE s.id = b.id)
+          AND b.name <> 'ELEKTRIX'
           AND bm.role <> 'seller'
         """,
         # Seed default category_gateways rule (Fashion -> Easebuzz, while store
-        # default stays Cashfree) if not already saved in business_settings.
+        # default stays Cashfree) on the canonical store business if unset.
         """
         UPDATE public.business_settings bs
         SET config = jsonb_set(
@@ -41,7 +42,7 @@ def upgrade() -> None:
             updated_at = now()
         FROM public.businesses b
         WHERE b.id = bs.business_id
-          AND COALESCE(b.is_seller, false) = false
+          AND (b.name = 'ELEKTRIX' OR NOT EXISTS (SELECT 1 FROM public.sellers s WHERE s.id = b.id))
           AND (bs.config::jsonb -> 'store' -> 'category_gateways') IS NULL
           AND (bs.config::jsonb -> 'store') IS NOT NULL
         """,

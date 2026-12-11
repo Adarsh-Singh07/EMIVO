@@ -475,8 +475,9 @@ class AdminService:
         page_size: int,
         team_only: bool = False,
     ):
+        store_bid = await get_store_business_id(self.session)
         clauses = []
-        params: dict = {"lim": page_size, "off": (page - 1) * page_size}
+        params: dict = {"lim": page_size, "off": (page - 1) * page_size, "store_bid": store_bid}
         if q:
             clauses.append("(u.email ILIKE :q OR u.first_name ILIKE :q OR u.last_name ILIKE :q)")
             params["q"] = f"%{q}%"
@@ -484,34 +485,39 @@ class AdminService:
             clauses.append("""
                 EXISTS (
                     SELECT 1 FROM business_members bm2
-                    JOIN businesses b2 ON b2.id = bm2.business_id
                     WHERE bm2.user_id = u.id
-                      AND COALESCE(b2.is_seller, false) = false
+                      AND bm2.business_id = :store_bid
                       AND bm2.role IN ('owner', 'platform_admin', 'staff')
                 )
             """)
         filters = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        # Aggregate roles ONLY from non-seller (canonical platform) businesses
-        # so marketplace sellers never inherit platform admin/owner roles here.
+        # Aggregate roles ONLY from the canonical ELEKTRIX platform business
+        # so marketplace seller memberships never grant/display admin roles.
         rows = (await self.session.execute(text(f"""
             SELECT u.id, u.email, u.first_name, u.last_name, u.is_active, u.suspended,
                    u.suspension_reason, u.created_at,
                    COALESCE(
                        array_agg(DISTINCT bm.role)
-                       FILTER (WHERE bm.role IS NOT NULL AND COALESCE(b.is_seller, false) = false),
+                       FILTER (WHERE bm.role IS NOT NULL AND bm.business_id = :store_bid),
                        ARRAY[]::text[]
                    ) AS roles
             FROM users u
-            LEFT JOIN business_members bm ON bm.user_id = u.id
-            LEFT JOIN businesses b ON b.id = bm.business_id
+            LEFT JOIN business_members bm
+                   ON bm.user_id = u.id
+                  AND bm.business_id = :store_bid
             {filters}
             GROUP BY u.id
             ORDER BY u.created_at DESC
             LIMIT :lim OFFSET :off
         """), params)).mappings().all()
+        count_params: dict = {}
+        if q:
+            count_params["q"] = params["q"]
+        if team_only:
+            count_params["store_bid"] = store_bid
         total = (await self.session.execute(text(f"""
             SELECT count(*) FROM users u {filters}
-        """), params)).scalar()
+        """), count_params)).scalar()
         return [dict(r) for r in rows], total
 
     # ------------------------------------------------------------------ #

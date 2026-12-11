@@ -14,8 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.exceptions import DomainException
 from core.redis import redis_manager
+from core.store import get_store_business_id
 from modules.auth.schemas import TokenResponse, UserCreate, UserLogin
-from modules.businesses.models import Business
 from modules.users.models import User, BusinessMember, RoleType
 
 logger = logging.getLogger(__name__)
@@ -173,13 +173,12 @@ class AuthService:
                 text("SELECT set_config('app.user_id', :uid, true)"),
                 {"uid": str(user.id)},
             )
+            store_id = await get_store_business_id(self.session)
             memberships = (
                 await self.session.execute(
-                    select(BusinessMember)
-                    .join(Business, Business.id == BusinessMember.business_id)
-                    .where(
+                    select(BusinessMember).where(
                         BusinessMember.user_id == user.id,
-                        func.coalesce(Business.is_seller, False) == False,
+                        BusinessMember.business_id == store_id,
                     )
                 )
             ).scalars().all()
@@ -200,15 +199,12 @@ class AuthService:
             text("SELECT set_config('app.user_id', :uid, true)"), {"uid": str(user.id)}
         )
         
-        # Load platform roles from non-seller businesses only; seller shop
-        # memberships must never grant admin/owner privileges on main auth.
-        stmt = (
-            select(BusinessMember)
-            .join(Business, Business.id == BusinessMember.business_id)
-            .where(
-                BusinessMember.user_id == user.id,
-                func.coalesce(Business.is_seller, False) == False,
-            )
+        # Load platform roles strictly from the canonical ELEKTRIX store business
+        # (seller-shop rows in `business_members` must never grant admin roles).
+        store_id = await get_store_business_id(self.session)
+        stmt = select(BusinessMember).where(
+            BusinessMember.user_id == user.id,
+            BusinessMember.business_id == store_id,
         )
         result = await self.session.execute(stmt)
         memberships = result.scalars().all()

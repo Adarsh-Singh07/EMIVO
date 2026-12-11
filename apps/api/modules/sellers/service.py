@@ -241,16 +241,17 @@ class SellerService:
             raise DomainException("Seller account is suspended. Please contact admin.", code="SUSPENDED", status_code=403)
 
         # 3. Check if user is also platform_admin / owner on the canonical store business
+        from core.store import get_store_business_id
+        store_bid = await get_store_business_id(self.session)
         u_roles_row = (await self.session.execute(
             text("""
                 SELECT array_agg(bm.role::text)
                 FROM business_members bm
                 JOIN users u ON u.id = bm.user_id
-                JOIN businesses b ON b.id = bm.business_id
                 WHERE lower(u.email) = :email
-                  AND COALESCE(b.is_seller, false) = false
+                  AND bm.business_id = :store_bid
             """),
-            {"email": norm_email},
+            {"email": norm_email, "store_bid": store_bid},
         )).fetchone()
         u_roles = u_roles_row[0] if (u_roles_row and u_roles_row[0]) else []
         roles = ["seller"]

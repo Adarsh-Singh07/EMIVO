@@ -1,7 +1,7 @@
 from fastapi import Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from typing import Optional, List, Callable
 from jose import jwt, JWTError
 
@@ -140,20 +140,19 @@ async def set_db_context(
     business_id = current_user._token_payload.get("business_id")
 
     if not business_id:
-        # Fall back to the user's first active non-seller business membership (staff/owners)
-        from modules.businesses.models import Business
+        # Resolve canonical store membership first (seller-shop memberships do
+        # not apply to storefront customer/admin contexts).
+        store_id = await get_store_business_id(session)
         stmt = (
             select(BusinessMember.business_id)
-            .join(Business, Business.id == BusinessMember.business_id)
             .where(
                 BusinessMember.user_id == current_user.id,
-                func.coalesce(Business.is_seller, False) == False,
+                BusinessMember.business_id == store_id,
             )
-            .order_by(BusinessMember.created_at)
             .limit(1)
         )
         res = await session.execute(stmt)
-        business_id = res.scalar()
+        business_id = res.scalar() or store_id
 
     if not business_id:
         # Storefront customers: scope to the canonical store tenant
