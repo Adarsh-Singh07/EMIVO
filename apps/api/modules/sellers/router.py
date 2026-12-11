@@ -390,17 +390,17 @@ async def apply_seller(data: SellerApplicationCreate, service: SellerService = D
 # Admin Management: Sellers & Category Approvals
 # -----------------------------------------------------------------------------
 
-@router.get("/api/v1/admin/sellers")
+@router.get("/api/v1/admin/sellers", dependencies=[Depends(require_staff)])
 async def admin_list_sellers(service: SellerService = Depends(_get_service)):
     return await service.list_sellers_for_admin()
 
 
-@router.post("/api/v1/admin/sellers", status_code=status.HTTP_201_CREATED)
+@router.post("/api/v1/admin/sellers", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_staff)])
 async def admin_create_seller(data: SellerCreateAdmin, service: SellerService = Depends(_get_service)):
     return await service.create_seller_by_admin(data)
 
 
-@router.post("/api/v1/admin/sellers/{seller_id}/approve")
+@router.post("/api/v1/admin/sellers/{seller_id}/approve", dependencies=[Depends(require_staff)])
 async def admin_approve_seller(
     seller_id: str,
     data: Optional[SellerApprovalRequest] = None,
@@ -409,7 +409,7 @@ async def admin_approve_seller(
     return await service.approve_seller(seller_id, data)
 
 
-@router.put("/api/v1/admin/sellers/{seller_id}")
+@router.put("/api/v1/admin/sellers/{seller_id}", dependencies=[Depends(require_staff)])
 async def admin_update_seller(
     seller_id: str,
     data: SellerAdminUpdate,
@@ -418,7 +418,7 @@ async def admin_update_seller(
     return await service.admin_update_seller(seller_id, data)
 
 
-@router.delete("/api/v1/admin/sellers/{seller_id}")
+@router.delete("/api/v1/admin/sellers/{seller_id}", dependencies=[Depends(require_staff)])
 async def admin_delete_seller(
     seller_id: str,
     service: SellerService = Depends(_get_service),
@@ -426,7 +426,7 @@ async def admin_delete_seller(
     return await service.admin_delete_seller(seller_id)
 
 
-@router.put("/api/v1/admin/sellers/{seller_id}/status")
+@router.put("/api/v1/admin/sellers/{seller_id}/status", dependencies=[Depends(require_staff)])
 async def admin_update_seller_status(
     seller_id: str,
     data: SellerStatusUpdate,
@@ -493,17 +493,17 @@ async def admin_reject_change_request(
     )
 
 
-@router.get("/api/v1/admin/categories/pending", response_model=List[CategoryApprovalItem])
+@router.get("/api/v1/admin/categories/pending", response_model=List[CategoryApprovalItem], dependencies=[Depends(require_staff)])
 async def admin_list_pending_categories(service: SellerService = Depends(_get_service)):
     return await service.list_pending_categories()
 
 
-@router.post("/api/v1/admin/categories/{category_id}/approve")
+@router.post("/api/v1/admin/categories/{category_id}/approve", dependencies=[Depends(require_staff)])
 async def admin_approve_category(category_id: str, service: SellerService = Depends(_get_service)):
     return await service.approve_category(category_id)
 
 
-@router.post("/api/v1/admin/categories/{category_id}/reject")
+@router.post("/api/v1/admin/categories/{category_id}/reject", dependencies=[Depends(require_staff)])
 async def admin_reject_category(category_id: str, service: SellerService = Depends(_get_service)):
     return await service.reject_category(category_id)
 
@@ -512,12 +512,12 @@ async def admin_reject_category(category_id: str, service: SellerService = Depen
 # Admin Catalog Deduplication Governance
 # -----------------------------------------------------------------------------
 
-@router.get("/api/v1/admin/catalog/duplicates", response_model=List[DuplicateCandidateItem])
+@router.get("/api/v1/admin/catalog/duplicates", response_model=List[DuplicateCandidateItem], dependencies=[Depends(require_staff)])
 async def admin_list_duplicates(service: SellerService = Depends(_get_service)):
     return await service.list_duplicate_candidates()
 
 
-@router.post("/api/v1/admin/catalog/duplicates/{id}/merge")
+@router.post("/api/v1/admin/catalog/duplicates/{id}/merge", dependencies=[Depends(require_staff)])
 async def admin_merge_duplicate(
     id: str,
     data: DuplicateMergeRequest,
@@ -526,11 +526,11 @@ async def admin_merge_duplicate(
     return await service.merge_duplicate_products(id, data.master_product_id, data.clean_title)
 
 
-@router.post("/api/v1/admin/catalog/duplicates/{id}/dismiss")
+@router.post("/api/v1/admin/catalog/duplicates/{id}/dismiss", dependencies=[Depends(require_staff)])
 async def admin_dismiss_duplicate(id: str, service: SellerService = Depends(_get_service)):
     return await service.dismiss_duplicate(id)
 
 
-@router.post("/api/v1/admin/catalog/duplicates/trigger-scan")
+@router.post("/api/v1/admin/catalog/duplicates/trigger-scan", dependencies=[Depends(require_staff)])
 async def admin_trigger_duplicate_scan(service: SellerService = Depends(_get_service)):
     return await service.run_ai_catalog_deduplication()

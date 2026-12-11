@@ -107,8 +107,8 @@ export default function CategoriesPage() {
  }
  setModalOpen(false);
  loadCategories();
- } catch (err) {
- toast.error("Failed to save category");
+ } catch (err: any) {
+ toast.error(err?.message ||"Failed to save category");
  } finally {
  setSaving(false);
  }
@@ -245,7 +245,7 @@ export default function CategoriesPage() {
  <label className={labelClass}>Name</label>
  <input className={inputClass} value={editingCat.name ||""} onChange={e => {
  const name = e.target.value;
- const slug = name.toLowerCase().replace(/[^a-z0-9]+/g,"-");
+ const slug = name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
  setEditingCat(prev => ({ ...prev, name, slug: prev.id ? prev.slug : slug }));
  }} required />
  </div>

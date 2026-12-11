@@ -2,9 +2,10 @@
 
 import { useEffect, useState, useMemo } from"react";
 import { useRouter, useParams } from"next/navigation";
-import { ArrowLeft, Save, Sparkles, Image as ImageIcon, Plus, Trash2, ShieldCheck, Clock, X } from"lucide-react";
+import { ArrowLeft, Save, Sparkles, Image as ImageIcon, Plus, Trash2, ShieldCheck, Clock, X, FolderPlus } from"lucide-react";
 import { apiClient, ApiError } from"@/lib/api-client";
 import { formatINR, paiseToRupees } from"@/lib/money";
+import { AddSubcategoryModal } from"@/components/AddSubcategoryModal";
 import { toast } from"sonner";
 
 interface CategoryNode {
@@ -22,6 +23,7 @@ export default function EditProductPage() {
 
  const [loading, setLoading] = useState(true);
  const [categories, setCategories] = useState<CategoryNode[]>([]);
+ const [subcatModalOpen, setSubcatModalOpen] = useState(false);
 
  // Form State
  const [name, setName] = useState("");
@@ -435,7 +437,18 @@ export default function EditProductPage() {
  </div>
 
  <div>
+ <div className="flex items-center justify-between">
  <label className="block text-xs font-semibold text-neutral-700">Subcategory</label>
+ {selectedMainCatId && (
+ <button
+ type="button"
+ onClick={() => setSubcatModalOpen(true)}
+ className="text-xs text-emerald-700 hover:text-emerald-800 inline-flex items-center gap-1 font-medium"
+ >
+ <FolderPlus className="w-3 h-3" /> + Add Subcategory
+ </button>
+ )}
+ </div>
  <select
  value={selectedSubCatId}
  onChange={(e) => setSelectedSubCatId(e.target.value)}
@@ -669,6 +682,29 @@ export default function EditProductPage() {
  </button>
  </div>
  </form>
+ <AddSubcategoryModal
+ open={subcatModalOpen}
+ onClose={() => setSubcatModalOpen(false)}
+ categories={categories}
+ defaultParentId={selectedMainCatId}
+ onAdded={async (res) => {
+ try {
+ const freshCats = await apiClient.get<CategoryNode[]>("/seller/categories");
+ setCategories(Array.isArray(freshCats) ? freshCats : []);
+ if (res.status === "APPROVED") {
+ if (res.parent_id) {
+ setSelectedMainCatId(res.parent_id);
+ setSelectedSubCatId(res.id);
+ } else {
+ setSelectedMainCatId(res.id);
+ setSelectedSubCatId("");
+ }
+ }
+ } catch {
+ // Non-fatal — modal already saved server-side
+ }
+ }}
+ />
  </div>
  );
 }

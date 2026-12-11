@@ -240,13 +240,15 @@ class SellerService:
         if seller.status == "SUSPENDED":
             raise DomainException("Seller account is suspended. Please contact admin.", code="SUSPENDED", status_code=403)
 
-        # 3. Check if user is also platform_admin / owner in business_members
+        # 3. Check if user is also platform_admin / owner on the canonical store business
         u_roles_row = (await self.session.execute(
             text("""
-                SELECT array_agg(bm.role::text) 
+                SELECT array_agg(bm.role::text)
                 FROM business_members bm
                 JOIN users u ON u.id = bm.user_id
+                JOIN businesses b ON b.id = bm.business_id
                 WHERE lower(u.email) = :email
+                  AND COALESCE(b.is_seller, false) = false
             """),
             {"email": norm_email},
         )).fetchone()
@@ -2312,40 +2314,98 @@ class SellerService:
 
     async def suggest_category(self, seller_id: str, data: CategorySuggestion) -> Dict[str, Any]:
         import uuid
-        formatted_name = _title_case(data.name)
-        slug = _slugify(formatted_name)
+        raw_name = (data.name or "").strip()
+        if not raw_name:
+            raise DomainException("Category name is required", code="BAD_REQUEST", status_code=400)
 
-        # Check existing
-        existing = (await self.session.execute(
-            text("""
-                SELECT id, status FROM categories 
-                WHERE lower(trim(name)) = lower(:name) 
-                  AND (parent_id = :pid OR (:pid IS NULL AND parent_id IS NULL))
-            """),
-            {"name": formatted_name, "pid": data.parent_id},
-        )).fetchone()
+        formatted_name = _title_case(raw_name)
+        base_slug = _slugify(formatted_name)
+        store_bid = await get_store_business_id(self.session)
+        await self.session.execute(
+            text("SELECT set_config('app.business_id', :bid, true)"),
+            {"bid": str(store_bid)},
+        )
+
+        # Verify seller is active (or master seller)
+        seller_row = (await self.session.execute(
+            text("SELECT email, business_name, status FROM sellers WHERE id = :sid"),
+            {"sid": seller_id},
+        )).mappings().first()
+        if not seller_row:
+            raise DomainException("Seller account not found", code="NOT_FOUND", status_code=404)
+        is_master = (
+            seller_row["email"] == "admin@elektrix.in"
+            or "Apana" in (seller_row["business_name"] or "")
+        )
+        if seller_row["status"] != "ACTIVE" and not is_master:
+            raise DomainException("Only active sellers can add categories", code="FORBIDDEN", status_code=403)
+
+        parent_row = None
+        parent_id = (data.parent_id or "").strip() or None
+        if parent_id:
+            parent_row = (await self.session.execute(
+                text("SELECT id, name, slug, parent_id, status FROM categories WHERE id = :pid AND business_id = :bid"),
+                {"pid": parent_id, "bid": store_bid},
+            )).mappings().first()
+            if not parent_row:
+                raise DomainException("Parent category not found", code="NOT_FOUND", status_code=404)
+            if parent_row["parent_id"] is not None:
+                raise DomainException(
+                    "Subcategories can only be added under top-level categories (e.g. Fashion)",
+                    code="INVALID_PARENT",
+                    status_code=400,
+                )
+
+        # Check existing under same parent (or root)
+        if parent_id:
+            existing = (await self.session.execute(
+                text(
+                    "SELECT id, slug, status FROM categories "
+                    "WHERE business_id = :bid AND lower(trim(name)) = lower(:name) AND parent_id = :pid"
+                ),
+                {"bid": store_bid, "name": formatted_name, "pid": parent_id},
+            )).mappings().first()
+        else:
+            existing = (await self.session.execute(
+                text(
+                    "SELECT id, slug, status FROM categories "
+                    "WHERE business_id = :bid AND lower(trim(name)) = lower(:name) AND parent_id IS NULL"
+                ),
+                {"bid": store_bid, "name": formatted_name},
+            )).mappings().first()
 
         if existing:
             return {
-                "id": str(existing[0]),
+                "id": str(existing["id"]),
                 "name": formatted_name,
-                "status": existing[1],
+                "slug": existing["slug"],
+                "parent_id": parent_id,
+                "status": existing["status"],
                 "message": "Category already exists",
             }
 
         cid = str(uuid.uuid4())
-        store_bid = await get_store_business_id(self.session)
+        slug = base_slug
+        slug_taken = (await self.session.execute(
+            text("SELECT 1 FROM categories WHERE business_id = :bid AND slug = :slug LIMIT 1"),
+            {"bid": store_bid, "slug": slug},
+        )).scalar()
+        if slug_taken:
+            suffix = _slugify(parent_row["name"]) if parent_row else cid[:4]
+            slug = f"{base_slug}-{suffix}"[:260]
+            slug_taken2 = (await self.session.execute(
+                text("SELECT 1 FROM categories WHERE business_id = :bid AND slug = :slug LIMIT 1"),
+                {"bid": store_bid, "slug": slug},
+            )).scalar()
+            if slug_taken2:
+                slug = f"{slug}-{cid[:4]}"[:260]
 
-        # Master Seller (Apana Enterprises) bypasses approval workflow
-        is_master = False
-        seller_row = (await self.session.execute(
-            text("SELECT email, business_name FROM sellers WHERE id = :sid"),
-            {"sid": seller_id},
-        )).fetchone()
-        if seller_row and (seller_row[0] == "admin@elektrix.in" or "Apana" in (seller_row[1] or "")):
-            is_master = True
-
-        init_status = "APPROVED" if is_master else "PENDING_APPROVAL"
+        # Active sellers can add subcategories under any existing APPROVED main category
+        # (such as Fashion) for immediate use; new top-level categories go to admin review
+        # unless created by the Master Seller.
+        parent_approved = bool(parent_row and (parent_row["status"] in (None, "APPROVED")))
+        auto_approve = is_master or (parent_id is not None and parent_approved)
+        init_status = "APPROVED" if auto_approve else "PENDING_APPROVAL"
 
         await self.session.execute(text("""
             INSERT INTO categories (id, business_id, name, slug, parent_id, status, requested_by_seller_id)
@@ -2355,7 +2415,7 @@ class SellerService:
             "bid": store_bid,
             "name": formatted_name,
             "slug": slug,
-            "pid": data.parent_id,
+            "pid": parent_id,
             "st": init_status,
             "sid": seller_id,
         })
@@ -2363,11 +2423,19 @@ class SellerService:
         return {
             "id": cid,
             "name": formatted_name,
+            "slug": slug,
+            "parent_id": parent_id,
             "status": init_status,
-            "message": "Category created and auto-approved for Master Seller" if is_master else "Category submitted for Admin review",
+            "message": (
+                f"Subcategory '{formatted_name}' added under {parent_row['name']}"
+                if (parent_row and init_status == "APPROVED")
+                else ("Category created and ready to use" if init_status == "APPROVED" else "Category submitted for Admin review")
+            ),
         }
 
     async def list_pending_categories(self) -> List[CategoryApprovalItem]:
+        store_bid = await get_store_business_id(self.session)
+        await self.session.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(store_bid)})
         query = text("""
             SELECT 
                 c.id, c.name, c.slug, c.parent_id, 
@@ -2400,6 +2468,8 @@ class SellerService:
         ]
 
     async def approve_category(self, category_id: str) -> Dict[str, Any]:
+        store_bid = await get_store_business_id(self.session)
+        await self.session.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(store_bid)})
         await self.session.execute(
             text("UPDATE categories SET status = 'APPROVED' WHERE id = :cid"),
             {"cid": category_id},
@@ -2408,6 +2478,8 @@ class SellerService:
         return {"status": "APPROVED", "category_id": category_id}
 
     async def reject_category(self, category_id: str) -> Dict[str, Any]:
+        store_bid = await get_store_business_id(self.session)
+        await self.session.execute(text("SELECT set_config('app.business_id', :bid, true)"), {"bid": str(store_bid)})
         await self.session.execute(
             text("UPDATE categories SET status = 'REJECTED' WHERE id = :cid"),
             {"cid": category_id},
@@ -2460,6 +2532,105 @@ class SellerService:
             for r in rows
         ]
 
+    async def _provision_seller_identity_and_business(
+        self,
+        *,
+        seller_id: str,
+        email: str,
+        phone: Optional[str],
+        hashed_pwd: str,
+        contact_name: str,
+        business_name: str,
+        city: Optional[str],
+        must_change_password: bool,
+    ) -> str:
+        """Create/sync backing `users`, `businesses`, and `business_members` rows
+        for an admin-created or approved seller without breaking table RLS."""
+        import uuid
+
+        user_row = (await self.session.execute(
+            text("SELECT id FROM users WHERE lower(email) = :e LIMIT 1"),
+            {"e": email},
+        )).fetchone()
+
+        uid = str(user_row[0]) if user_row else str(uuid.uuid4())
+        if not user_row:
+            await self.session.execute(text("""
+                INSERT INTO users (
+                    id, email, phone, password_hash, first_name, last_name,
+                    is_active, is_email_verified, mfa_enabled
+                )
+                VALUES (:uid, :email, :phone, :pwd, :fn, :ln, TRUE, TRUE, FALSE)
+            """), {
+                "uid": uid,
+                "email": email,
+                "phone": phone,
+                "pwd": hashed_pwd,
+                "fn": (contact_name or business_name).strip()[:100] or "Seller",
+                "ln": "Seller",
+            })
+        else:
+            # users_update_policy requires app.user_id = target row id
+            prev_uid = (await self.session.execute(text("SELECT current_setting('app.user_id', true)"))).scalar()
+            await self.session.execute(text("SELECT set_config('app.user_id', :uid, true)"), {"uid": uid})
+            await self.session.execute(text("""
+                UPDATE users
+                SET password_hash = :pwd,
+                    is_active = TRUE,
+                    phone = COALESCE(:phone, phone),
+                    updated_at = now()
+                WHERE id = :uid
+            """), {"pwd": hashed_pwd, "phone": phone, "uid": uid})
+            await self.session.execute(text("SELECT set_config('app.user_id', :uid, true)"), {"uid": prev_uid or ""})
+
+        slug = _slugify(business_name) + f"-{seller_id[:4]}"
+        biz_exists = (await self.session.execute(
+            text("SELECT id FROM businesses WHERE id = :id"),
+            {"id": seller_id},
+        )).scalar()
+        biz_settings = json.dumps({"city": city or "", "must_change_password": bool(must_change_password)})
+        if not biz_exists:
+            await self.session.execute(text("""
+                INSERT INTO businesses (id, name, slug, is_active, is_seller, contact_email, contact_phone, settings)
+                VALUES (:id, :name, :slug, TRUE, TRUE, :email, :phone, CAST(:settings AS json))
+            """), {
+                "id": seller_id,
+                "name": business_name.strip(),
+                "slug": slug,
+                "email": email,
+                "phone": phone,
+                "settings": biz_settings,
+            })
+        else:
+            await self.session.execute(text("""
+                UPDATE businesses
+                SET name = :name,
+                    is_active = TRUE,
+                    is_seller = TRUE,
+                    contact_email = :email,
+                    contact_phone = COALESCE(:phone, contact_phone),
+                    settings = CAST(:settings AS json),
+                    updated_at = now()
+                WHERE id = :id
+            """), {
+                "id": seller_id,
+                "name": business_name.strip(),
+                "email": email,
+                "phone": phone,
+                "settings": biz_settings,
+            })
+
+        bm_exists = (await self.session.execute(
+            text("SELECT id FROM business_members WHERE business_id = :bid AND user_id = :uid LIMIT 1"),
+            {"bid": seller_id, "uid": uid},
+        )).scalar()
+        if not bm_exists:
+            await self.session.execute(text("""
+                INSERT INTO business_members (id, business_id, user_id, role)
+                VALUES (:id, :bid, :uid, 'owner')
+            """), {"id": str(uuid.uuid4()), "bid": seller_id, "uid": uid})
+        return uid
+
     async def create_seller_by_admin(self, data: SellerCreateAdmin) -> Dict[str, Any]:
         import uuid
         norm_email = data.email.strip().lower()
@@ -2497,53 +2668,18 @@ class SellerService:
             rating_count=0,
         )
         self.session.add(seller)
+        await self.session.flush()
 
-        # Ensure user account exists in users table with hashed_password
-        user_row = (await self.session.execute(
-            text("SELECT id FROM users WHERE lower(email) = :e"),
-            {"e": norm_email},
-        )).fetchone()
-
-        uid = str(user_row[0]) if user_row else str(uuid.uuid4())
-        if not user_row:
-            await self.session.execute(text("""
-                INSERT INTO users (id, email, phone, password_hash, first_name, last_name, is_active, role)
-                VALUES (:uid, :email, :phone, :pwd, :fn, :ln, TRUE, 'SELLER')
-                ON CONFLICT (id) DO NOTHING;
-            """), {
-                "uid": uid,
-                "email": norm_email,
-                "phone": data.phone,
-                "pwd": hashed_pwd,
-                "fn": data.name.strip() or data.business_name.strip(),
-                "ln": "Seller",
-            })
-        else:
-            await self.session.execute(text("""
-                UPDATE users SET password_hash = :pwd WHERE id = :uid
-            """), {"pwd": hashed_pwd, "uid": uid})
-
-        # Also add to businesses
-        slug = _slugify(data.business_name) + f"-{sid[:4]}"
-        await self.session.execute(text("""
-            INSERT INTO businesses (id, name, slug, is_active, is_seller, contact_email, contact_phone, settings)
-            VALUES (:id, :name, :slug, TRUE, TRUE, :email, :phone, :settings)
-            ON CONFLICT (id) DO NOTHING;
-        """), {
-            "id": sid,
-            "name": data.business_name.strip(),
-            "slug": slug,
-            "email": norm_email,
-            "phone": data.phone,
-            "settings": json.dumps({"city": data.city or "", "must_change_password": bool(data.must_change_password)}),
-        })
-
-        # Map business_member
-        await self.session.execute(text("""
-            INSERT INTO business_members (business_id, user_id, role)
-            VALUES (:bid, :uid, 'owner')
-            ON CONFLICT (business_id, user_id) DO NOTHING;
-        """), {"bid": sid, "uid": uid})
+        await self._provision_seller_identity_and_business(
+            seller_id=sid,
+            email=norm_email,
+            phone=data.phone,
+            hashed_pwd=hashed_pwd,
+            contact_name=data.name.strip(),
+            business_name=data.business_name.strip(),
+            city=data.city,
+            must_change_password=bool(data.must_change_password),
+        )
 
         # Queue welcome email to outbox
         from core.models import OutboxEvent
@@ -2703,57 +2839,16 @@ class SellerService:
             seller.commission_rate = data.commission_rate
 
         norm_email = seller.email.strip().lower()
-
-        # Ensure user account exists in users table with role SELLER
-        user_row = (await self.session.execute(
-            text("SELECT id FROM users WHERE lower(email) = :e"),
-            {"e": norm_email},
-        )).fetchone()
-
-        uid = str(user_row[0]) if user_row else str(uuid.uuid4())
-        if not user_row:
-            await self.session.execute(text("""
-                INSERT INTO users (id, email, phone, password_hash, first_name, last_name, is_active, role)
-                VALUES (:uid, :email, :phone, :pwd, :fn, :ln, TRUE, 'SELLER')
-                ON CONFLICT (id) DO NOTHING;
-            """), {
-                "uid": uid,
-                "email": norm_email,
-                "phone": seller.phone,
-                "pwd": hashed_pwd,
-                "fn": seller.name or seller.business_name,
-                "ln": "Seller",
-            })
-        else:
-            await self.session.execute(text("""
-                UPDATE users SET password_hash = :pwd, role = 'SELLER', is_active = TRUE WHERE id = :uid
-            """), {"pwd": hashed_pwd, "uid": uid})
-
-        # Ensure business record exists
-        slug = _slugify(seller.business_name) + f"-{seller.id[:4]}"
-        await self.session.execute(text("""
-            INSERT INTO businesses (id, name, slug, is_active, is_seller, contact_email, contact_phone, settings)
-            VALUES (:id, :name, :slug, TRUE, TRUE, :email, :phone, :settings)
-            ON CONFLICT (id) DO UPDATE SET
-                is_active = TRUE,
-                is_seller = TRUE,
-                contact_email = EXCLUDED.contact_email,
-                contact_phone = EXCLUDED.contact_phone;
-        """), {
-            "id": seller.id,
-            "name": seller.business_name,
-            "slug": slug,
-            "email": norm_email,
-            "phone": seller.phone,
-            "settings": json.dumps({"city": seller.city or "", "must_change_password": True}),
-        })
-
-        # Map business_member
-        await self.session.execute(text("""
-            INSERT INTO business_members (business_id, user_id, role)
-            VALUES (:bid, :uid, 'owner')
-            ON CONFLICT (business_id, user_id) DO NOTHING;
-        """), {"bid": seller.id, "uid": uid})
+        await self._provision_seller_identity_and_business(
+            seller_id=seller.id,
+            email=norm_email,
+            phone=seller.phone,
+            hashed_pwd=hashed_pwd,
+            contact_name=(seller.name or seller.business_name).strip(),
+            business_name=seller.business_name.strip(),
+            city=seller.city,
+            must_change_password=True,
+        )
 
         # Queue welcome outbox event
         from core.models import OutboxEvent

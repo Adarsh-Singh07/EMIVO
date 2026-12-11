@@ -82,6 +82,7 @@ class Category(Base):
     image_url = Column(String(1000), nullable=True)
     icon = Column(String(255), nullable=True)
     keywords = Column(String(500), nullable=True)
+    status = Column(String(50), nullable=True, default="APPROVED", server_default="APPROVED")
 
     products = relationship("Product", back_populates="category")
     children = relationship("Category", cascade="all, delete-orphan", lazy="selectin")

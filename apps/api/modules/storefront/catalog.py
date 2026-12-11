@@ -370,7 +370,9 @@ class CatalogService:
                     SELECT c.id, c.name, c.slug, c.parent_id, c.image_url, c.icon, c.keywords,
                            (SELECT count(*) FROM products p
                             WHERE p.category_id = c.id AND p.status = 'ACTIVE') AS product_count
-                    FROM categories c WHERE c.business_id = :bid
+                    FROM categories c
+                    WHERE c.business_id = :bid
+                      AND (c.status = 'APPROVED' OR c.status IS NULL)
                     ORDER BY c.position ASC, c.name ASC
                 """),
                 {"bid": store_id},

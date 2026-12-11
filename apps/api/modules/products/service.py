@@ -421,8 +421,9 @@ class ProductService:
         from sqlalchemy import select, func
         business_id = await self._get_current_business_id()
 
-        # Format name to Title Case
         raw_name = (data.name or "").strip()
+        if not raw_name:
+            raise DomainException("Category name is required", code="BAD_REQUEST", status_code=400)
         words = raw_name.split()
         title_words = []
         for w in words:
@@ -436,24 +437,45 @@ class ProductService:
         if formatted_name and formatted_name[0].islower():
             formatted_name = formatted_name[0].upper() + formatted_name[1:]
 
+        parent_id = (data.parent_id or "").strip() or None
+        parent_row = None
+        if parent_id:
+            parent_row = (await self.session.execute(
+                select(Category).where(Category.id == parent_id, Category.business_id == business_id)
+            )).scalar_one_or_none()
+            if not parent_row:
+                raise DomainException("Parent category not found", code="NOT_FOUND", status_code=404)
+
         # Case-insensitive deduplication check
         norm_name = formatted_name.lower().strip()
         existing_stmt = select(Category).where(
             Category.business_id == business_id,
             func.lower(func.trim(Category.name)) == norm_name,
-            (Category.parent_id == data.parent_id) if data.parent_id else (Category.parent_id.is_(None)),
+            (Category.parent_id == parent_id) if parent_id else (Category.parent_id.is_(None)),
         )
         existing = (await self.session.execute(existing_stmt)).scalar_one_or_none()
         if existing:
             return existing
 
+        raw_slug = (data.slug or "").strip()
+        slug = _slugify(raw_slug) if raw_slug else _slugify(formatted_name)
+        slug_exists = (await self.session.execute(
+            select(Category.id).where(Category.business_id == business_id, Category.slug == slug)
+        )).scalar_one_or_none()
+        if slug_exists:
+            suffix = parent_row.slug if (parent_row and parent_row.slug) else uuid.uuid4().hex[:4]
+            slug = f"{slug}-{suffix}"[:260]
+
         category = Category(
             business_id=business_id,
             name=formatted_name,
-            slug=_slugify(formatted_name),
-            parent_id=data.parent_id,
-            position=data.position,
+            slug=slug,
+            parent_id=parent_id,
+            position=data.position or 0,
             image_url=data.image_url,
+            icon=data.icon,
+            keywords=data.keywords,
+            status="APPROVED",
         )
         self.session.add(category)
         await self.session.commit()
@@ -464,7 +486,6 @@ class ProductService:
     async def update_category(self, category_id: str, data) -> "Category":
         from modules.products.models import Category
         from sqlalchemy import select
-        from sqlalchemy import select
         business_id = await self._get_current_business_id()
         result = await self.session.execute(
             select(Category).where(Category.id == category_id, Category.business_id == business_id)
@@ -472,11 +493,25 @@ class ProductService:
         category = result.scalar_one_or_none()
         if not category:
             raise DomainException("Category not found", code="NOT_FOUND", status_code=404)
-        
+
         update_data = data.model_dump(exclude_unset=True)
+        if "parent_id" in update_data:
+            pid = (update_data["parent_id"] or "").strip() or None
+            if pid == category_id:
+                raise DomainException("Category cannot be its own parent", code="INVALID_PARENT", status_code=400)
+            if pid:
+                parent_ok = (await self.session.execute(
+                    select(Category.id).where(Category.id == pid, Category.business_id == business_id)
+                )).scalar_one_or_none()
+                if not parent_ok:
+                    raise DomainException("Parent category not found", code="NOT_FOUND", status_code=404)
+            update_data["parent_id"] = pid
+        if "slug" in update_data and update_data["slug"]:
+            update_data["slug"] = _slugify(update_data["slug"])
+
         for key, value in update_data.items():
             setattr(category, key, value)
-            
+
         await self.session.commit()
         # Re-fetch to ensure children are loaded for Pydantic
         await self.session.refresh(category)

@@ -22,6 +22,7 @@ import {
 } from"lucide-react";
 import { apiClient, ApiError } from"@/lib/api-client";
 import { formatINR } from"@/lib/money";
+import { AddSubcategoryModal } from"@/components/AddSubcategoryModal";
 import { toast } from"sonner";
 
 interface CategoryNode {
@@ -143,9 +144,7 @@ export default function AddProductPage() {
 
  // Category Suggestion Modal
  const [showSuggestModal, setShowSuggestModal] = useState(false);
- const [suggestName, setSuggestName] = useState("");
- const [suggestIsSubcategory, setSuggestIsSubcategory] = useState(true);
- const [suggesting, setSuggesting] = useState(false);
+ const [suggestDefaultParentId, setSuggestDefaultParentId] = useState("");
 
  const [submittingProduct, setSubmittingProduct] = useState(false);
 
@@ -193,9 +192,7 @@ export default function AddProductPage() {
  fetchSellerProfile();
  }, []);
 
- // Load category tree
- useEffect(() => {
- async function fetchCategories() {
+ const fetchCategories = async () => {
  try {
  setLoadingCats(true);
  let data: CategoryNode[] = [];
@@ -210,7 +207,10 @@ export default function AddProductPage() {
  } finally {
  setLoadingCats(false);
  }
- }
+ };
+
+ // Load category tree
+ useEffect(() => {
  fetchCategories();
  }, []);
 
@@ -409,33 +409,7 @@ export default function AddProductPage() {
  setSpecs(specs.filter((_, i) => i !== index));
  };
 
- // Suggest Category
- const handleSuggestCategory = async (e: React.FormEvent) => {
- e.preventDefault();
- if (!suggestName.trim()) {
- toast.error("Please enter a category name");
- return;
- }
-
- const titleCased = toTitleCase(suggestName);
- setSuggesting(true);
- try {
- const parentId = suggestIsSubcategory ? (selectedMainCatId || null) : null;
- const res = await apiClient.post<{ id: string; name: string; status: string; message: string }>(
-"/seller/categories/suggest",
- { name: titleCased, parent_id: parentId }
- );
-
- toast.success(res.message ||"Category suggestion submitted for admin review");
- setShowSuggestModal(false);
- setSuggestName("");
- } catch (err) {
- const msg = err instanceof ApiError ? err.message :"Failed to suggest category";
- toast.error(msg);
- } finally {
- setSuggesting(false);
- }
- };
+ // Form Submit handler follows
 
  // Submit Brand New Product Listing
  const handleCreateNewProduct = async (e: React.FormEvent) => {
@@ -1026,7 +1000,7 @@ export default function AddProductPage() {
  <button
  type="button"
  onClick={() => {
- setSuggestIsSubcategory(false);
+ setSuggestDefaultParentId("");
  setShowSuggestModal(true);
  }}
  className="text-xs text-emerald-700 hover:text-emerald-800 flex items-center gap-1"
@@ -1071,12 +1045,12 @@ export default function AddProductPage() {
  <button
  type="button"
  onClick={() => {
- setSuggestIsSubcategory(true);
+ setSuggestDefaultParentId(selectedMainCatId);
  setShowSuggestModal(true);
  }}
- className="text-xs text-emerald-700 hover:text-emerald-800 flex items-center gap-1"
+ className="text-xs text-emerald-700 hover:text-emerald-800 flex items-center gap-1 font-medium"
  >
- <FolderPlus className="w-3 h-3" /> + Suggest Subcategory
+ <FolderPlus className="w-3 h-3" /> + Add Subcategory
  </button>
  )}
  </div>
@@ -1430,61 +1404,24 @@ export default function AddProductPage() {
  </form>
  )}
 
- {/* --------------------------------------------------------------------- */}
- {/* MODAL: SUGGEST NEW CATEGORY / SUBCATEGORY */}
- {/* --------------------------------------------------------------------- */}
- {showSuggestModal && (
- <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 animate-in fade-in duration-150">
- <div className="bg-white rounded-md max-w-md w-full p-6 border border-neutral-200 space-y-4">
- <div className="flex items-start justify-between border-b border-neutral-100 pb-3">
- <div>
- <h3 className="text-sm font-semibold text-neutral-900">
- {suggestIsSubcategory ?"Suggest Subcategory" :"Suggest Main Category"}
- </h3>
- <p className="text-xs text-neutral-500">Submitted for immediate Admin approval.</p>
- </div>
- <button
- type="button"
- onClick={() => setShowSuggestModal(false)}
- className="text-neutral-400 hover:text-neutral-600"
- >
- ×
- </button>
- </div>
-
- <form onSubmit={handleSuggestCategory} className="space-y-4">
- <div>
- <label className="block text-xs font-semibold text-neutral-700">Category Name</label>
- <input
- type="text"
- required
- value={suggestName}
- onChange={(e) => setSuggestName(e.target.value)}
- placeholder="e.g. Wireless Audio"
- className="ex-input mt-1.5 w-full rounded-md border border-neutral-200 px-3.5 text-xs text-neutral-900"
+ <AddSubcategoryModal
+ open={showSuggestModal}
+ onClose={() => setShowSuggestModal(false)}
+ categories={categories}
+ defaultParentId={suggestDefaultParentId}
+ onAdded={async (res) => {
+ await fetchCategories();
+ if (res.status === "APPROVED") {
+ if (res.parent_id) {
+ setSelectedMainCatId(res.parent_id);
+ setSelectedSubCatId(res.id);
+ } else {
+ setSelectedMainCatId(res.id);
+ setSelectedSubCatId("");
+ }
+ }
+ }}
  />
- </div>
-
- <div className="flex items-center justify-end gap-2 pt-2">
- <button
- type="button"
- onClick={() => setShowSuggestModal(false)}
- className="px-3.5 py-1.5 text-xs text-neutral-600 hover:text-neutral-900"
- >
- Cancel
- </button>
- <button
- type="submit"
- disabled={suggesting}
- className="px-4 py-2 rounded-md bg-neutral-900 text-white text-xs font-semibold hover:bg-neutral-700 disabled:opacity-50"
- >
- {suggesting ?"Submitting..." :"Submit Suggestion"}
- </button>
- </div>
- </form>
- </div>
- </div>
- )}
  </div>
  );
 }
