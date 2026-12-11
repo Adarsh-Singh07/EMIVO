@@ -507,41 +507,51 @@ async def weekly_digest(ctx) -> int:
 
 async def sync_pending_refunds(ctx: dict) -> int:
     """Poll Cashfree for all non-terminal refunds so portal status & emails stay live."""
+    from sqlalchemy import text
+    import modules.inventory.service  # noqa: F401 — avoid circular import via modules.payments
     from modules.payments.service import PaymentService
 
-    async with _session() as session:
-        rows = (await session.execute(text("""
-            SELECT id FROM payments
-            WHERE provider = 'CASHFREE'
-              AND (
-                status = 'REFUNDED'
-                OR EXISTS (
-                  SELECT 1 FROM payment_events pe
-                  WHERE pe.payment_id = payments.id AND pe.event_type = 'payment_refunded'
-                )
-              )
-              AND COALESCE(upper(metadata_info->'refund'->>'refund_status'), '') NOT IN ('SUCCESS', 'FAILED', 'CANCELLED')
-              AND created_at > now() - interval '30 days'
-            ORDER BY updated_at ASC
-            LIMIT 25
-        """))).scalars().all()
-
+    maker, engine = ctx.get("db") or (None, None)
+    owns_session = maker is None
+    if owns_session:
+        maker, engine = await _session()
     synced = 0
-    for pid in rows:
-        try:
-            async with _session() as p_session:
-                await PaymentService(p_session).sync_payment_refund_status(
-                    str(pid),
-                    emit_notification=True,
-                    notify_on_initial=True,
-                    throttled=False,
-                )
-                synced += 1
-        except Exception:
-            logger.warning("sync_pending_refunds: failed for payment %s", pid, exc_info=True)
-    if synced:
-        logger.info("sync_pending_refunds: synced %d refund(s)", synced)
-    return synced
+    try:
+        async with maker() as session:
+            rows = (await session.execute(text("""
+                SELECT id FROM payments
+                WHERE provider = 'CASHFREE'
+                  AND (
+                    status = 'REFUNDED'
+                    OR EXISTS (
+                      SELECT 1 FROM payment_events pe
+                      WHERE pe.payment_id = payments.id AND pe.event_type = 'payment_refunded'
+                    )
+                  )
+                  AND COALESCE(upper(metadata_info->'refund'->>'refund_status'), '') NOT IN ('SUCCESS', 'FAILED', 'CANCELLED')
+                  AND created_at > now() - interval '30 days'
+                ORDER BY updated_at ASC
+                LIMIT 25
+            """))).scalars().all()
+
+        for pid in rows:
+            try:
+                async with maker() as p_session:
+                    await PaymentService(p_session).sync_payment_refund_status(
+                        str(pid),
+                        emit_notification=True,
+                        notify_on_initial=True,
+                        throttled=False,
+                    )
+                    synced += 1
+            except Exception:
+                logger.warning("sync_pending_refunds: failed for payment %s", pid, exc_info=True)
+        if synced:
+            logger.info("sync_pending_refunds: synced %d refund(s)", synced)
+        return synced
+    finally:
+        if owns_session:
+            await engine.dispose()
 
 
 class WorkerSettings:
