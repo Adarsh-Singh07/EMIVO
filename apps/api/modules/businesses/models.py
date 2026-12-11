@@ -17,6 +17,7 @@ class Business(Base, TimestampMixin, SoftDeleteMixin):
         String(100), unique=True, index=True, nullable=False
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_seller: Mapped[bool | None] = mapped_column(Boolean, default=False, nullable=True)
     settings: Mapped[dict | None] = mapped_column(JSON, default={}, nullable=False)
 
     # Contact info
