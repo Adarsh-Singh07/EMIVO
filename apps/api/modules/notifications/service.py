@@ -29,6 +29,7 @@ IN_APP: dict[str, tuple[str, str]] = {
     "order.delivered": ("Order delivered", "Your order {order_number} was delivered."),
     "order.cancelled": ("Order cancelled", "Your order {order_number} was cancelled."),
     "order.refunded": ("Refund initiated", "Refund for {order_number} is on its way."),
+    "order.refund_status": ("Refund update", "Refund status updated for order {order_number}."),
     "return.requested": ("Return requested", "Return {return_number} for order {order_number} was submitted."),
     "return.approved": ("Return approved", "Return {return_number} for order {order_number} was approved."),
     "return.pickup_scheduled": ("Pickup scheduled", "Pickup scheduled for return {return_number} ({order_number})."),
@@ -180,6 +181,38 @@ class NotificationService:
         # 3. In-app
         if event_type in IN_APP and user_id:
             title_tpl, body_tpl = IN_APP[event_type]
+            if event_type in ("order.refund_status", "order.refunded"):
+                from core.money import format_inr_paise
+                rst = str(payload.get("refund_status") or "PENDING").upper()
+                amt = format_inr_paise(payload.get("refund_amount") or 0)
+                order_no = payload.get("order_number") or ""
+                if rst == "SUCCESS":
+                    title_text = "Refund processed"
+                    arn = payload.get("refund_arn")
+                    body_text = (
+                        f"Your refund of {amt} for order {order_no} has been processed"
+                        + (f" (Bank ARN: {arn})." if arn else ".")
+                    )
+                elif rst == "ONHOLD":
+                    title_text = "Refund on hold"
+                    body_text = f"Your refund of {amt} for order {order_no} is currently on hold with the bank."
+                elif rst in ("FAILED", "CANCELLED"):
+                    title_text = f"Refund {rst.lower()}"
+                    body_text = f"Refund of {amt} for order {order_no} could not be completed. Please contact support."
+                else:
+                    title_text = "Refund sent to bank"
+                    eta = payload.get("estimated_by")
+                    eta_str = ""
+                    if eta:
+                        try:
+                            from datetime import datetime as _dt
+                            eta_str = f" Expected by {_dt.fromisoformat(str(eta)).strftime('%d %b %Y').lstrip('0')}."
+                        except ValueError:
+                            eta_str = f" Expected by {eta}."
+                    body_text = f"Refund of {amt} for order {order_no} is pending bank processing.{eta_str}"
+            else:
+                title_text = title_tpl.format(**payload) if "{" in title_tpl else title_tpl
+                body_text = body_tpl.format(**payload)
             notif_link = (
                 f"/product/{payload['slug']}"
                 if event_type in ("stock_alert.subscribed", "product.back_in_stock") and payload.get("slug")
@@ -191,13 +224,14 @@ class NotificationService:
                 else {
                     "order_id": payload.get("order_id"),
                     **({"return_id": payload.get("return_id")} if payload.get("return_id") else {}),
+                    **({"refund_status": payload.get("refund_status")} if payload.get("refund_status") else {}),
                 }
             )
             self.session.add(Notification(
                 user_id=str(user_id),
                 type=event_type,
-                title=title_tpl.format(**payload) if "{" in title_tpl else title_tpl,
-                body=body_tpl.format(**payload),
+                title=title_text,
+                body=body_text,
                 link=notif_link,
                 data=notif_data,
             ))

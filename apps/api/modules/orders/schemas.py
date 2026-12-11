@@ -166,6 +166,24 @@ class OrderResponseV2(OrderResponse):
     invoice_generated_at: Optional[datetime] = None
     manual_invoice_url: Optional[str] = None
     fulfillment_type: Optional[str] = "STANDARD"
+    refund_details: Optional["RefundStatusInfo"] = None
+
+
+class RefundStatusInfo(BaseModel):
+    refund_id: Optional[str] = None
+    cf_refund_id: Optional[str] = None
+    refund_status: str
+    status_description: Optional[str] = None
+    refund_arn: Optional[str] = None
+    refund_mode: Optional[str] = None
+    refund_speed: Optional[str] = None
+    refund_note: Optional[str] = None
+    refund_amount: Optional[int] = None
+    created_at: Optional[str] = None
+    processed_at: Optional[str] = None
+    estimated_by: Optional[str] = None
+    provider: Optional[str] = None
+    last_synced_at: Optional[str] = None
 
 
 class VerifyDeliveryOtpRequest(BaseModel):

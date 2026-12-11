@@ -33,6 +33,7 @@ import { openOrderInvoice } from "@/lib/invoice";
 import { inr, formatDate } from "@/lib/format";
 import { toast } from "sonner";
 import PaymentRetryActions from "@/components/site/PaymentRetryActions";
+import RefundTrackingCard, { getRefundBadgeStyle } from "@/components/site/RefundTrackingCard";
 
 /* ── Status presentation ─────────────────────────────────────────── */
 const STATUS_STYLES: Record<string, { bg: string; text: string; border: string; label: string }> = {
@@ -105,6 +106,13 @@ function statusStyle(status: string) {
       label: status,
     }
   );
+}
+
+function orderBadgeStyle(order: OrderV2) {
+  if (order.status?.toUpperCase() === "REFUNDED") {
+    return getRefundBadgeStyle(order.refund_details);
+  }
+  return statusStyle(order.status);
 }
 
 /* ── Cancel Modal ──────────────────────────────────────────────────── */
@@ -442,7 +450,7 @@ function OrderTimeline({ status }: { status: string }) {
 
 /* ── Order Detail Panel ────────────────────────────────────────────── */
 function OrderDetail({
-  order,
+  order: initialOrder,
   onBack,
   onCancelled,
 }: {
@@ -451,11 +459,31 @@ function OrderDetail({
   onCancelled: (id: string, updated: OrderV2) => void;
 }) {
   const router = useRouter();
+  const [order, setOrder] = useState<OrderV2>(initialOrder);
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [showReturnModal, setShowReturnModal] = useState(false);
   const [orderReturns, setOrderReturns] = useState<ReturnRequestItem[]>([]);
   const [withdrawingId, setWithdrawingId] = useState<string | null>(null);
-  const st = statusStyle(order.status);
+
+  useEffect(() => {
+    setOrder(initialOrder);
+    if (initialOrder.status?.toUpperCase() === "REFUNDED") {
+      let active = true;
+      storeApi
+        .getOrder(initialOrder.id)
+        .then((fresh) => {
+          if (active && fresh) {
+            setOrder(fresh);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+  }, [initialOrder]);
+
+  const st = orderBadgeStyle(order);
   const canCancel = CAN_CANCEL.has(order.status?.toUpperCase());
 
   const loadOrderReturns = useCallback(() => {
@@ -593,18 +621,27 @@ function OrderDetail({
                 )}
                 {order.payment_status && (
                   <span className="flex items-center gap-1">
-                    <span
-                      className={`inline-block h-2 w-2 rounded-full ${
-                        ["SUCCESS", "CONFIRMED"].includes(order.payment_status.toUpperCase())
-                          ? "bg-green-500"
-                          : ["CREATED", "PENDING", "INITIATED"].includes(order.payment_status.toUpperCase())
-                            ? "bg-amber-400"
-                            : order.payment_status.toUpperCase() === "REFUNDED"
-                              ? "bg-blue-400"
-                              : "bg-red-400"
-                      }`}
-                    />
-                    Payment {order.payment_status.toLowerCase()}
+                    {order.payment_status.toUpperCase() === "REFUNDED" && order.refund_details ? (
+                      <>
+                        <span className={`inline-block h-2 w-2 rounded-full ${getRefundBadgeStyle(order.refund_details).dot}`} />
+                        {getRefundBadgeStyle(order.refund_details).label}
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          className={`inline-block h-2 w-2 rounded-full ${
+                            ["SUCCESS", "CONFIRMED"].includes(order.payment_status.toUpperCase())
+                              ? "bg-green-500"
+                              : ["CREATED", "PENDING", "INITIATED"].includes(order.payment_status.toUpperCase())
+                                ? "bg-amber-400"
+                                : order.payment_status.toUpperCase() === "REFUNDED"
+                                  ? "bg-amber-400"
+                                  : "bg-red-400"
+                          }`}
+                        />
+                        Payment {order.payment_status.toLowerCase()}
+                      </>
+                    )}
                   </span>
                 )}
                 {order.payment_txnid && (
@@ -775,19 +812,18 @@ function OrderDetail({
       <div className="border border-neutral-200 rounded-2xl p-5 bg-white mb-4">
         <h3 className="text-sm font-semibold mb-4">Order Progress</h3>
         <OrderTimeline status={order.status} />
-        {["CANCELLED", "REFUNDED"].includes(order.status?.toUpperCase()) && (
+        {order.status?.toUpperCase() === "REFUNDED" && (
+          <div className="mt-2">
+            <RefundTrackingCard order={order} />
+          </div>
+        )}
+        {order.status?.toUpperCase() === "CANCELLED" && (
           <div className="flex items-center gap-3 p-4 rounded-xl bg-red-50 border border-red-100">
             <Ban className="w-5 h-5 text-red-500 shrink-0" />
             <div>
-              <p className="text-sm font-medium text-red-700">
-                {order.status === "CANCELLED"
-                  ? "Order cancelled"
-                  : "Refund initiated"}
-              </p>
+              <p className="text-sm font-medium text-red-700">Order cancelled</p>
               <p className="text-xs text-red-500 mt-0.5">
-                {order.status === "REFUNDED"
-                  ? "Refund will reach your original payment method within 5–7 business days."
-                  : "Any amount paid will be refunded to the original payment method."}
+                Any amount paid will be refunded to the original payment method.
               </p>
             </div>
           </div>
@@ -1060,7 +1096,7 @@ function OrderDetail({
 
 /* ── Order Card ──────────────────────────────────────────────────────*/
 function OrderCard({ order, onClick }: { order: OrderV2; onClick: () => void }) {
-  const st = statusStyle(order.status);
+  const st = orderBadgeStyle(order);
   const firstItem = order.items?.[0];
   // WS7: never mirror the order id as a tracking number.
   const trackingNumber =

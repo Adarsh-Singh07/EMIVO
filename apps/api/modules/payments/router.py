@@ -182,6 +182,21 @@ async def refund_payment(
     )
 
 
+@router.post(
+    "/{payment_id}/sync-refund",
+    dependencies=[Depends(require_staff)],
+)
+async def sync_payment_refund(
+    payment_id: str,
+    service: PaymentService = Depends(get_payment_service),
+):
+    """Fetch live refund status from Cashfree and notify customer if updated."""
+    snapshot = await service.sync_payment_refund_status(
+        payment_id, emit_notification=True, notify_on_initial=True
+    )
+    return {"status": "ok", "refund": snapshot}
+
+
 @router.get(
     "/{payment_id}",
     response_model=PaymentResponse,

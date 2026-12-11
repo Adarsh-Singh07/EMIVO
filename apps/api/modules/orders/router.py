@@ -120,7 +120,7 @@ async def track_order_by_number(
     """Order tracking by human order number (guest tracking or account owner)."""
     is_staff = _is_staff(current_user) if current_user else False
     order = await service.get_order_by_number(order_number, current_user, is_staff)
-    data = OrderResponseV2.model_validate(order)
+    data = (await service.enrich_order_responses([order]))[0]
     if is_staff:
         data.delivery_otp = None
     return data
@@ -146,7 +146,7 @@ async def get_order(
     """Retrieve a single order by ID. Customers can only view their own."""
     is_staff = _is_staff(current_user)
     order = await service.get_order_for_user(order_id, current_user, is_staff)
-    data = OrderResponseV2.model_validate(order)
+    data = (await service.enrich_order_responses([order]))[0]
     if is_staff:
         data.delivery_otp = None  # Never reveal delivery OTP to staff or admin
     return data
@@ -166,7 +166,7 @@ async def update_order_status(
     """Update order status with state transition validation, inventory
     side effects and customer notifications (staff only)."""
     order = await service.update_order_status(order_id, payload, actor=actor)
-    data = OrderResponseV2.model_validate(order)
+    data = (await service.enrich_order_responses([order]))[0]
     data.delivery_otp = None
     return data
 

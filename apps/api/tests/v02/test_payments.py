@@ -413,3 +413,212 @@ async def test_cashfree_expiry_guard_and_staff_restore(client, admin, monkeypatc
     assert r_b.json()["stock_committed"] is True if "stock_committed" in r_b.json() else True
 
 
+async def test_cashfree_refund_status_webhook_sync_and_template(client, admin, monkeypatch):
+    """REFUND_STATUS_WEBHOOK + /sync-refund persist live Cashfree refund metadata,
+    queue deduped order.refund_status notifications, render the email template,
+    and expose refund_details on order tracking & detail endpoints."""
+    from core.config import settings
+    from core.database import async_session_maker
+    from modules.notifications.templates import TEMPLATES
+    from modules.payments.providers.cashfree import CashfreeProvider
+    from pydantic import SecretStr
+    from sqlalchemy import text
+
+    cf_secret = "cf_live_refund_secret_test"
+    monkeypatch.setattr(settings, "cashfree_client_secret", SecretStr(cf_secret))
+    monkeypatch.setattr(settings, "cashfree_webhook_secret", SecretStr(""))
+
+    buyer = await register_and_login(client, 600010)
+    order = await _place_pending_online_order(client, buyer)
+    cf_order_id = f"cf_{order['id'].replace('-', '_')}"
+    init = (await _initiate(client, buyer, order)).json()
+    payment = init["payment"]
+
+    async with async_session_maker() as s:
+        await s.execute(
+            text(
+                "UPDATE payments SET provider = 'CASHFREE', provider_order_id = :coid, "
+                "provider_payment_id = '7232711399', status = 'SUCCESS' WHERE id = :pid"
+            ),
+            {"coid": cf_order_id, "pid": payment["id"]},
+        )
+        await s.execute(
+            text("UPDATE orders SET status = 'REFUNDED', payment_status = 'REFUNDED' WHERE id = :oid"),
+            {"oid": order["id"]},
+        )
+        await s.commit()
+
+    # 1. Deliver REFUND_STATUS_WEBHOOK (PENDING)
+    pending_payload = {
+        "type": "REFUND_STATUS_WEBHOOK",
+        "data": {
+            "refund": {
+                "cf_refund_id": 161014078,
+                "cf_payment_id": 7232711399,
+                "refund_id": "rf_test_pending_01",
+                "order_id": cf_order_id,
+                "refund_amount": order["total"] / 100.0,
+                "refund_currency": "INR",
+                "refund_note": "Order cancelled by customer",
+                "refund_status": "PENDING",
+                "status_description": "In Progress",
+                "refund_mode": "STANDARD",
+                "requested_speed": "STANDARD",
+                "refund_arn": None,
+                "created_at": "2026-12-11T10:54:10+05:30",
+                "processed_at": None,
+            }
+        },
+    }
+    raw_pending = json.dumps(pending_payload)
+    ts1 = f"ts_{uuid.uuid4().hex[:10]}"
+    sig1 = _sign_webhook(cf_secret, ts1, raw_pending)
+
+    r_wh1 = await client.post(
+        "/api/v1/payments/webhook/cashfree",
+        content=raw_pending,
+        headers={
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": sig1,
+            "X-Webhook-Timestamp": ts1,
+        },
+    )
+    assert r_wh1.status_code == 200, r_wh1.text
+    assert r_wh1.json()["handled"]["refund_synced"] == "PENDING"
+
+    # Mock fetch_refunds so throttled read doesn't hit network if Redis isn't warmed
+    async def fake_fetch_refunds(self, coid: str):
+        return [{
+            "cf_refund_id": "161014078",
+            "refund_id": "rf_test_pending_01",
+            "order_id": coid,
+            "refund_amount": order["total"] / 100.0,
+            "refund_status": "PENDING",
+            "status_description": "In Progress",
+            "refund_arn": None,
+            "refund_mode": "NORMAL",
+            "refund_speed": {"requested": "STANDARD", "accepted": "STANDARD"},
+            "created_at": "2026-12-11T10:54:10+05:30",
+            "processed_at": None,
+        }]
+
+    monkeypatch.setattr(CashfreeProvider, "fetch_refunds", fake_fetch_refunds)
+
+    # Order detail & guest/owner track endpoint return live refund_details
+    r_track = await client.get(f"/api/v1/orders/track/{order['order_number']}", headers=buyer["headers"])
+    assert r_track.status_code == 200, r_track.text
+    rd = r_track.json()["refund_details"]
+    assert rd is not None
+    assert rd["refund_status"] == "PENDING"
+    assert rd["refund_id"] == "rf_test_pending_01"
+    assert rd["cf_refund_id"] == "161014078"
+    assert rd["estimated_by"] is not None
+
+    # 2. Deliver REFUND_STATUS_WEBHOOK (SUCCESS with Bank ARN) -> queues second outbox event
+    success_payload = {
+        "type": "REFUND_STATUS_WEBHOOK",
+        "data": {
+            "refund": {
+                "cf_refund_id": 161014078,
+                "cf_payment_id": 7232711399,
+                "refund_id": "rf_test_pending_01",
+                "order_id": cf_order_id,
+                "refund_amount": order["total"] / 100.0,
+                "refund_currency": "INR",
+                "refund_status": "SUCCESS",
+                "status_description": "Refund processed successfully",
+                "refund_arn": "ARN9988776655",
+                "refund_mode": "STANDARD",
+                "processed_speed": "STANDARD",
+                "created_at": "2026-12-11T10:54:10+05:30",
+                "processed_at": "2026-12-14T11:20:00+05:30",
+            }
+        },
+    }
+    raw_success = json.dumps(success_payload)
+    ts2 = f"ts_{uuid.uuid4().hex[:10]}"
+    sig2 = _sign_webhook(cf_secret, ts2, raw_success)
+    r_wh2 = await client.post(
+        "/api/v1/payments/webhook/cashfree",
+        content=raw_success,
+        headers={
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": sig2,
+            "X-Webhook-Timestamp": ts2,
+        },
+    )
+    assert r_wh2.status_code == 200, r_wh2.text
+    assert r_wh2.json()["handled"]["refund_synced"] == "SUCCESS"
+
+    r_detail = await client.get(f"/api/v1/orders/{order['id']}", headers=buyer["headers"])
+    assert r_detail.status_code == 200
+    assert r_detail.json()["refund_details"]["refund_status"] == "SUCCESS"
+    assert r_detail.json()["refund_details"]["refund_arn"] == "ARN9988776655"
+
+    # Verify outbox events recorded both PENDING and SUCCESS transitions without duplicating
+    async with async_session_maker() as s:
+        ev_statuses = (await s.execute(
+            text(
+                "SELECT payload->>'refund_status' FROM outbox_events "
+                "WHERE type = 'order.refund_status' AND payload->>'order_id' = :oid "
+                "ORDER BY created_at ASC"
+            ),
+            {"oid": order["id"]},
+        )).scalars().all()
+    assert ev_statuses == ["PENDING", "SUCCESS"]
+
+    # 3. Verify manual staff sync-refund endpoint & email template rendering
+    async def fake_fetch_refunds_success(self, coid: str):
+        return [{
+            "cf_refund_id": "161014078",
+            "refund_id": "rf_test_pending_01",
+            "order_id": coid,
+            "refund_amount": order["total"] / 100.0,
+            "refund_status": "SUCCESS",
+            "status_description": "Refund processed successfully",
+            "refund_arn": "ARN9988776655",
+            "refund_mode": "NORMAL",
+            "refund_speed": {"requested": "STANDARD", "accepted": "STANDARD", "processed": "STANDARD"},
+            "created_at": "2026-12-11T10:54:10+05:30",
+            "processed_at": "2026-12-14T11:20:00+05:30",
+        }]
+
+    monkeypatch.setattr(CashfreeProvider, "fetch_refunds", fake_fetch_refunds_success)
+    r_staff_sync = await client.post(f"/api/v1/payments/{payment['id']}/sync-refund", headers=admin)
+    assert r_staff_sync.status_code == 200, r_staff_sync.text
+    assert r_staff_sync.json()["refund"]["refund_status"] == "SUCCESS"
+    assert r_staff_sync.json()["refund"]["refund_arn"] == "ARN9988776655"
+
+    subj_p, html_p = TEMPLATES["order.refund_status"](
+        {
+            "order_number": order["order_number"],
+            "refund_amount": order["total"],
+            "refund_status": "PENDING",
+            "status_description": "In Progress",
+            "refund_id": "rf_test_pending_01",
+            "cf_refund_id": "161014078",
+            "estimated_by": "2026-12-19",
+            "provider": "cashfree",
+        },
+        "https://elektrix.in",
+    )
+    assert "Refund pending" in subj_p
+    assert "rf_test_pending_01" in html_p
+    assert "19 Dec 2026" in html_p
+
+    subj_s, html_s = TEMPLATES["order.refund_status"](
+        {
+            "order_number": order["order_number"],
+            "refund_amount": order["total"],
+            "refund_status": "SUCCESS",
+            "refund_arn": "ARN9988776655",
+            "refund_id": "rf_test_pending_01",
+            "provider": "cashfree",
+        },
+        "https://elektrix.in",
+    )
+    assert "Refund processed" in subj_s
+    assert "ARN9988776655" in html_s
+
+
+

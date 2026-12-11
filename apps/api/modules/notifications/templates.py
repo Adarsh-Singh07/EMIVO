@@ -400,20 +400,163 @@ def order_cancelled(p: dict, storefront_url: str) -> tuple[str, str]:
     )
 
 
-def order_refunded(p: dict, storefront_url: str) -> tuple[str, str]:
-    body = (
-        f"A refund of <b style='color:{INK};'>{_rupees(p.get('refund_amount', 0))}</b> for order "
-        f"<b style='color:{INK};'>{p.get('order_number','')}</b> has been initiated. It typically "
-        "reaches your original payment method within <b style='color:#3f3f46;'>5–7 business days</b>, "
-        "depending on your bank."
+def _format_refund_date(val: object) -> str:
+    if not val:
+        return ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if len(s) <= 10:
+            return dt.strftime("%d %b %Y").lstrip("0")
+        return dt.strftime("%d %b %Y, %I:%M %p").lstrip("0")
+    except ValueError:
+        return s
+
+
+def order_refund_status(p: dict, storefront_url: str) -> tuple[str, str]:
+    import html as _html
+
+    order_no = _html.escape(str(p.get("order_number") or ""))
+    amount_str = _rupees(p.get("refund_amount") or 0)
+    status = str(p.get("refund_status") or "PENDING").strip().upper()
+    desc = str(p.get("status_description") or "").strip()
+    refund_id = str(p.get("refund_id") or "").strip()
+    cf_refund_id = str(p.get("cf_refund_id") or "").strip()
+    arn = str(p.get("refund_arn") or "").strip()
+    reason = str(p.get("reason") or "").strip()
+    eta = _format_refund_date(p.get("estimated_by"))
+    processed_at = _format_refund_date(p.get("processed_at"))
+    created_at = _format_refund_date(p.get("created_at"))
+    provider_raw = str(p.get("provider") or "Cashfree").strip()
+    provider_label = {"cashfree": "Cashfree", "easebuzz": "Easebuzz"}.get(
+        provider_raw.lower(), provider_raw.title()
+    )
+
+    if status == "SUCCESS":
+        pill = ("REFUND PROCESSED", GREEN)
+        subject = f"Refund processed · {order_no}"
+        heading = "Your refund has been processed"
+        lead = (
+            f"Your refund of <b style='color:{INK};'>{amount_str}</b> for order "
+            f"<b style='color:{INK};'>{order_no}</b> has been processed by { _html.escape(provider_label) }. "
+            + (
+                f"Use Bank Reference (ARN) <b style='color:{INK};'>{_html.escape(arn)}</b> if you need to check with your bank."
+                if arn
+                else "It should reflect in your original payment account shortly."
+            )
+        )
+        status_label = f'<span style="color:{GREEN};font-weight:700;">Processed</span>'
+    elif status == "ONHOLD":
+        pill = ("REFUND ON HOLD", AMBER)
+        subject = f"Refund on hold · {order_no}"
+        heading = "Your refund is temporarily on hold"
+        lead = (
+            f"Your refund of <b style='color:{INK};'>{amount_str}</b> for order "
+            f"<b style='color:{INK};'>{order_no}</b> is currently on hold"
+            + (f" ({_html.escape(desc)})" if desc else "")
+            + ". Our support team is monitoring it and will update you as soon as the bank releases it."
+        )
+        status_label = f'<span style="color:{AMBER};font-weight:700;">On Hold</span>'
+    elif status in ("FAILED", "CANCELLED"):
+        pill = (f"REFUND {status}", RED)
+        subject = f"Refund update · {order_no}"
+        heading = "Update needed on your refund"
+        lead = (
+            f"The refund attempt of <b style='color:{INK};'>{amount_str}</b> for order "
+            f"<b style='color:{INK};'>{order_no}</b> returned status <b style='color:{RED};'>{_html.escape(status)}</b>"
+            + (f" ({_html.escape(desc)})" if desc else "")
+            + ". Please reply to this email or contact our support team so we can complete your refund promptly."
+        )
+        status_label = f'<span style="color:{RED};font-weight:700;">{_html.escape(status.title())}</span>'
+    else:
+        pill = ("REFUND PENDING", AMBER)
+        subject = f"Refund pending with bank · {order_no}"
+        heading = "Your refund has been sent to the bank"
+        eta_phrase = (
+            f"It should be processed by <b style='color:{INK};'>{_html.escape(eta)}</b>."
+            if eta
+            else "It typically reaches your original payment method within <b style='color:#3f3f46;'>5–7 business days</b>."
+        )
+        lead = (
+            f"A refund of <b style='color:{INK};'>{amount_str}</b> for order "
+            f"<b style='color:{INK};'>{order_no}</b> has been initiated via {_html.escape(provider_label)} "
+            f"and sent to your bank for processing. {eta_phrase}"
+        )
+        status_label = (
+            f'<span style="color:{AMBER};font-weight:700;">Pending'
+            + (f" — {_html.escape(desc)}" if desc else " — Processing with bank")
+            + "</span>"
+        )
+
+    rows: list[tuple[str, str]] = [
+        ("Refund amount", f"<b style='color:{INK};'>{amount_str}</b>"),
+        ("Current status", status_label),
+    ]
+    if eta and status in ("PENDING", "ONHOLD"):
+        rows.append(("Expected credit by", f"<b style='color:{INK};'>{_html.escape(eta)}</b>"))
+    if processed_at:
+        rows.append(("Processed on", _html.escape(processed_at)))
+    elif created_at:
+        rows.append(("Initiated on", _html.escape(created_at)))
+    if arn:
+        rows.append((
+            "Bank ARN / RRN",
+            f"<span style='font-family:Menlo,Consolas,monospace;color:{INK};font-weight:600;'>{_html.escape(arn)}</span>",
+        ))
+    if refund_id:
+        rows.append((
+            "Refund ID",
+            f"<span style='font-family:Menlo,Consolas,monospace;color:{INK};'>{_html.escape(refund_id)}</span>",
+        ))
+    if cf_refund_id:
+        rows.append((
+            f"{_html.escape(provider_label)} Ref #",
+            f"<span style='font-family:Menlo,Consolas,monospace;color:{MUTED};'>{_html.escape(cf_refund_id)}</span>",
+        ))
+    if reason:
+        rows.append(("Remarks", _html.escape(reason)))
+
+    row_html = "".join(
+        "<tr>"
+        f"<td style='padding:8px 4px;color:{FAINT};font-size:13px;white-space:nowrap;vertical-align:top;'>{k}</td>"
+        f"<td style='padding:8px 4px;color:{MUTED};font-size:13px;text-align:right;'>{v}</td>"
+        "</tr>"
+        for k, v in rows
+    )
+    details_card = (
+        f"<div style='margin:20px 0 0;'><table role='presentation' width='100%' cellpadding='0' "
+        f"cellspacing='0' style='border:1px solid {LINE};border-radius:12px;'>"
+        f"<tr><td style='background:#fafafa;padding:9px 14px;font-size:11px;font-weight:700;"
+        f"letter-spacing:1.2px;text-transform:uppercase;color:#a1a1aa;border-radius:12px 12px 0 0;'>"
+        f"Live refund tracking</td></tr>"
+        f"<tr><td style='padding:4px 14px;'>"
+        f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>{row_html}</table>"
+        f"</td></tr></table></div>"
+    )
+    track_url = (
+        f"{storefront_url}/order-tracking?order={order_no}"
+        if order_no
+        else _order_link(storefront_url)
     )
     return (
-        f"Refund initiated · {p.get('order_number','')}",
-        _shell("Your refund is on the way", body, _order_link(storefront_url), "View order",
-               preheader=f"{_rupees(p.get('refund_amount', 0))} refund for {p.get('order_number','')}.",
-               header_meta=f"ORDER {p.get('order_number','')}",
-               pill=("REFUND INITIATED", GREEN)),
+        subject,
+        _shell(
+            heading,
+            f"{lead}{details_card}",
+            track_url,
+            "Track live refund status",
+            preheader=f"{amount_str} refund ({status.title()}) for order {order_no}.",
+            header_meta=f"ORDER {order_no}",
+            pill=pill,
+        ),
     )
+
+
+def order_refunded(p: dict, storefront_url: str) -> tuple[str, str]:
+    return order_refund_status(p, storefront_url)
 
 
 def cart_reminder(p: dict, storefront_url: str) -> tuple[str, str]:
@@ -1097,6 +1240,7 @@ TEMPLATES = {
     "order.delivered": order_delivered,
     "order.cancelled": order_cancelled,
     "order.refunded": order_refunded,
+    "order.refund_status": order_refund_status,
     "auth.password_reset": password_reset,
     "auth.welcome": welcome,
     "auth.otp_login": otp_login,

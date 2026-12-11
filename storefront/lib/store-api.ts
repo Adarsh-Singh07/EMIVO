@@ -315,6 +315,24 @@ export interface OrderV2 {
   items: OrderItemV2[];
   created_at: string;
   updated_at?: string;
+  refund_details?: RefundStatusInfo | null;
+}
+
+export interface RefundStatusInfo {
+  refund_id?: string | null;
+  cf_refund_id?: string | null;
+  refund_status: string;
+  status_description?: string | null;
+  refund_arn?: string | null;
+  refund_mode?: string | null;
+  refund_speed?: string | null;
+  refund_note?: string | null;
+  refund_amount?: number | null;
+  created_at?: string | null;
+  processed_at?: string | null;
+  estimated_by?: string | null;
+  provider?: string | null;
+  last_synced_at?: string | null;
 }
 
 export interface CheckoutResponse {

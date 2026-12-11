@@ -223,8 +223,9 @@ class CashfreeProvider(BasePaymentProvider):
             payload["refund_amount"] = 0  # full refund — Cashfree ignores amount for full
 
         url = f"{self.base_url}/orders/{cf_order_id}/refunds"
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(url, json=payload, headers=self._get_headers())
+        headers = {**self._get_headers(), "x-api-version": "2025-01-01"}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
 
         if resp.status_code >= 400:
             logger.error("Cashfree refund failed: %s", resp.text)
@@ -238,6 +239,47 @@ class CashfreeProvider(BasePaymentProvider):
         return {
             "id": data.get("refund_id") or data.get("id"),
             "refund_id": data.get("refund_id"),
+            "cf_refund_id": str(data.get("cf_refund_id")) if data.get("cf_refund_id") is not None else None,
+            "cf_payment_id": str(data.get("cf_payment_id")) if data.get("cf_payment_id") is not None else None,
+            "order_id": data.get("order_id") or cf_order_id,
             "status": data.get("refund_status"),
+            "refund_status": data.get("refund_status"),
+            "status_description": data.get("status_description"),
+            "refund_arn": data.get("refund_arn"),
             "amount": data.get("refund_amount"),
+            "refund_amount": data.get("refund_amount"),
+            "refund_currency": data.get("refund_currency") or "INR",
+            "refund_mode": data.get("refund_mode"),
+            "refund_speed": data.get("refund_speed"),
+            "refund_note": data.get("refund_note"),
+            "created_at": data.get("created_at"),
+            "processed_at": data.get("processed_at"),
         }
+
+    async def fetch_refunds(self, cf_order_id: str) -> list[dict[str, Any]]:
+        """List all refunds for a Cashfree order (GET /pg/orders/{order_id}/refunds)."""
+        url = f"{self.base_url}/orders/{cf_order_id}/refunds"
+        headers = {**self._get_headers(), "x-api-version": "2025-01-01"}
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code >= 400:
+            logger.warning("Cashfree fetch_refunds(%s) HTTP %s: %s", cf_order_id, resp.status_code, resp.text[:300])
+            return []
+        data = resp.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return [data]
+        return []
+
+    async def fetch_refund(self, cf_order_id: str, refund_id: str) -> dict[str, Any]:
+        """Fetch a single refund by merchant refund_id (GET /pg/orders/{order_id}/refunds/{refund_id})."""
+        url = f"{self.base_url}/orders/{cf_order_id}/refunds/{refund_id}"
+        headers = {**self._get_headers(), "x-api-version": "2025-01-01"}
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code >= 400:
+            logger.warning("Cashfree fetch_refund(%s, %s) HTTP %s: %s", cf_order_id, refund_id, resp.status_code, resp.text[:300])
+            return {}
+        data = resp.json()
+        return data if isinstance(data, dict) else {}

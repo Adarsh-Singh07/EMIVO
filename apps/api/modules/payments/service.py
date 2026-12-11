@@ -12,7 +12,7 @@ Guarantees:
 """
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
@@ -34,6 +34,97 @@ from modules.payments.repository import PaymentRepository
 from modules.payments.schemas import PaymentCreate, PaymentResponse, PaginatedPaymentsResponse
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_refund_eta(created_at_iso: Optional[str], speed: Optional[str], refund_status: Optional[str]) -> Optional[str]:
+    st = (refund_status or "").upper()
+    if st not in ("PENDING", "ONHOLD", ""):
+        return None
+    spd = (speed or "").upper()
+    if spd == "INSTANT":
+        return "Within 24 hours"
+    ist = timezone(timedelta(hours=5, minutes=30))
+    base_dt: Optional[datetime] = None
+    if created_at_iso:
+        try:
+            base_dt = datetime.fromisoformat(str(created_at_iso).replace("Z", "+00:00"))
+        except ValueError:
+            base_dt = None
+    if base_dt is None:
+        base_dt = datetime.now(ist)
+    else:
+        base_dt = base_dt.astimezone(ist)
+    eta_dt = base_dt + timedelta(days=8)
+    return f"{eta_dt.day} {eta_dt.strftime('%b %Y')}"
+
+
+def _normalize_refund_snapshot(
+    raw: dict[str, Any],
+    *,
+    provider_name: str,
+    fallback_amount_paise: int = 0,
+    fallback_refund_id: Optional[str] = None,
+    fallback_note: Optional[str] = None,
+) -> dict[str, Any]:
+    """Normalize Cashfree REST/webhook or Easebuzz/Mock refund payloads."""
+    raw = raw or {}
+    raw_status = str(raw.get("refund_status") or raw.get("status") or "").strip().upper()
+    if raw_status in ("PROCESSED", "COMPLETED"):
+        raw_status = "SUCCESS"
+    if not raw_status:
+        raw_status = "PENDING"
+
+    speed_obj = raw.get("refund_speed")
+    if isinstance(speed_obj, dict):
+        speed_val = (
+            speed_obj.get("processed")
+            or speed_obj.get("accepted")
+            or speed_obj.get("requested")
+            or raw.get("refund_mode")
+            or "STANDARD"
+        )
+    else:
+        speed_val = (
+            raw.get("processed_speed")
+            or raw.get("requested_speed")
+            or speed_obj
+            or raw.get("refund_mode")
+            or "STANDARD"
+        )
+    speed_str = str(speed_val).upper() if speed_val else "STANDARD"
+
+    raw_amt = raw.get("refund_amount") if raw.get("refund_amount") is not None else raw.get("amount")
+    amt_paise = _amount_str_to_paise(raw_amt) or int(fallback_amount_paise or 0)
+
+    created_at = raw.get("created_at")
+    processed_at = raw.get("processed_at")
+    refund_id = raw.get("refund_id") or raw.get("id") or fallback_refund_id
+    cf_refund_id = str(raw["cf_refund_id"]) if raw.get("cf_refund_id") is not None else None
+    desc = raw.get("status_description")
+    if not desc and raw_status == "PENDING":
+        desc = "Refund sent to the bank for processing."
+    elif not desc and raw_status == "SUCCESS":
+        desc = "Refund processed successfully."
+
+    return {
+        "refund_id": str(refund_id) if refund_id else None,
+        "cf_refund_id": cf_refund_id,
+        "refund_status": raw_status,
+        "status_description": desc,
+        "refund_arn": raw.get("refund_arn") or None,
+        "refund_amount": amt_paise,
+        "refund_currency": str(raw.get("refund_currency") or "INR").upper(),
+        "refund_mode": str(raw.get("refund_mode") or speed_str),
+        "refund_speed": speed_str,
+        "refund_note": raw.get("refund_note") or fallback_note,
+        "created_at": str(created_at) if created_at else None,
+        "processed_at": str(processed_at) if processed_at else None,
+        "estimated_by": _compute_refund_eta(
+            str(created_at) if created_at else None, speed_str, raw_status
+        ),
+        "last_synced_at": datetime.now(timezone.utc).isoformat(),
+        "provider": provider_name.lower(),
+    }
 
 
 def _amount_str_to_paise(value: Any) -> Optional[int]:
@@ -895,23 +986,48 @@ class PaymentService:
                 "Payment already refunded or refund in progress",
                 code="CONFLICT", status_code=409,
             )
+        refund_snapshot: Optional[dict[str, Any]] = None
+        refund_id = None
         try:
             # Cashfree requires the order id (provider_order_id), not the payment id.
             if payment.provider_payment_id:
                 provider_amt = None if (refund_amount is None and already_refunded == 0) else target_amount
-                provider_refund = await get_provider(payment.provider.value.lower()).refund(
+                pname = payment.provider.value.lower()
+                provider_refund = await get_provider(pname).refund(
                     payment.provider_payment_id,
                     amount=provider_amt,
                     provider_order_id=payment.provider_order_id,
                 )
                 refund_id = provider_refund.get("id") or provider_refund.get("refund_id")
+                refund_snapshot = _normalize_refund_snapshot(
+                    provider_refund,
+                    provider_name=pname,
+                    fallback_amount_paise=target_amount,
+                    fallback_refund_id=refund_id,
+                    fallback_note=reason,
+                )
             else:
-                refund_id = None
+                refund_snapshot = _normalize_refund_snapshot(
+                    {"refund_status": "PENDING", "refund_amount": target_amount / 100.0},
+                    provider_name=payment.provider.value.lower() if payment.provider else "online",
+                    fallback_amount_paise=target_amount,
+                    fallback_note=reason,
+                )
         except Exception:
             if is_full_settlement:
                 await self.repository.update_status(payment_id, PaymentStatus.SUCCESS)
                 await self.db.commit()
             raise
+
+        if refund_snapshot:
+            new_meta = {**(payment.metadata_info or {}), "refund": refund_snapshot}
+            payment.metadata_info = new_meta
+            await self.db.execute(
+                text(
+                    "UPDATE payments SET metadata_info = CAST(:meta AS jsonb), updated_at = now() WHERE id = :pid"
+                ),
+                {"meta": json.dumps(new_meta), "pid": str(payment_id)},
+            )
 
         await self.repository.log_event(
             payment_id=payment_id,
@@ -920,6 +1036,17 @@ class PaymentService:
                 "refund_amount": target_amount,
                 "reason": reason,
                 "provider_refund_id": refund_id,
+                **(
+                    {
+                        "refund_status": refund_snapshot.get("refund_status"),
+                        "cf_refund_id": refund_snapshot.get("cf_refund_id"),
+                        "refund_arn": refund_snapshot.get("refund_arn"),
+                        "status_description": refund_snapshot.get("status_description"),
+                        "estimated_by": refund_snapshot.get("estimated_by"),
+                    }
+                    if refund_snapshot
+                    else {}
+                ),
             },
         )
 
@@ -936,6 +1063,7 @@ class PaymentService:
             elif order.stock_committed:
                 await self.inventory.restock_for_order(order)
             if emit_order_refunded:
+                snap = refund_snapshot or {}
                 self.db.add(OutboxEvent(
                     tenant_id=order.business_id,
                     type="order.refunded",
@@ -945,6 +1073,16 @@ class PaymentService:
                         "user_id": str(order.user_id),
                         "refund_amount": target_amount,
                         "reason": reason,
+                        "refund_id": snap.get("refund_id") or refund_id,
+                        "cf_refund_id": snap.get("cf_refund_id"),
+                        "refund_status": snap.get("refund_status") or "PENDING",
+                        "status_description": snap.get("status_description"),
+                        "refund_arn": snap.get("refund_arn"),
+                        "refund_speed": snap.get("refund_speed"),
+                        "created_at": snap.get("created_at"),
+                        "processed_at": snap.get("processed_at"),
+                        "estimated_by": snap.get("estimated_by"),
+                        "provider": snap.get("provider"),
                     },
                 ))
 
@@ -1132,6 +1270,247 @@ class PaymentService:
         }
 
     # ------------------------------------------------------------------ #
+    # Refund status sync (Cashfree REST & REFUND_STATUS_WEBHOOK)          #
+    # ------------------------------------------------------------------ #
+
+    async def _apply_refund_snapshot(
+        self,
+        payment: Payment,
+        snapshot: dict[str, Any],
+        *,
+        source: str,
+        emit_notification: bool = True,
+        notify_on_initial: bool = True,
+    ) -> dict[str, Any]:
+        """Persist normalized refund snapshot onto payment metadata and emit a
+        deduped `order.refund_status` outbox event when status changes or on
+        initial backfill."""
+        meta = dict(payment.metadata_info or {})
+        prev = meta.get("refund") if isinstance(meta.get("refund"), dict) else None
+        prev_status = (prev.get("refund_status") or "").upper() if prev else ""
+        prev_arn = (prev.get("refund_arn") or "") if prev else ""
+
+        new_status = (snapshot.get("refund_status") or "PENDING").upper()
+        new_arn = snapshot.get("refund_arn") or ""
+
+        # Preserve initial note/refund_id if missing in incoming payload
+        if prev and not snapshot.get("refund_note") and prev.get("refund_note"):
+            snapshot["refund_note"] = prev.get("refund_note")
+        if prev and not snapshot.get("refund_id") and prev.get("refund_id"):
+            snapshot["refund_id"] = prev.get("refund_id")
+
+        new_meta = {**meta, "refund": snapshot}
+        payment.metadata_info = new_meta
+        await self.db.execute(
+            text(
+                "UPDATE payments SET metadata_info = CAST(:meta AS jsonb), updated_at = now() WHERE id = :pid"
+            ),
+            {"meta": json.dumps(new_meta), "pid": str(payment.id)},
+        )
+
+        # Keep payment.status = REFUNDED when refund exists
+        if payment.status == PaymentStatus.SUCCESS and new_status in ("PENDING", "ONHOLD", "SUCCESS"):
+            await self.repository.update_status(payment.id, PaymentStatus.REFUNDED)
+
+        changed = (not prev) or (prev_status != new_status) or (new_arn and new_arn != prev_arn)
+        if changed:
+            await self.repository.log_event(
+                payment.id,
+                "refund_status_updated",
+                {
+                    "source": source,
+                    "refund_id": snapshot.get("refund_id"),
+                    "cf_refund_id": snapshot.get("cf_refund_id"),
+                    "refund_status": new_status,
+                    "status_description": snapshot.get("status_description"),
+                    "refund_arn": snapshot.get("refund_arn"),
+                    "refund_amount": snapshot.get("refund_amount"),
+                    "estimated_by": snapshot.get("estimated_by"),
+                    "processed_at": snapshot.get("processed_at"),
+                },
+            )
+
+        order = await self.order_repository.get_by_id(payment.order_id)
+        if order and emit_notification:
+            should_notify = (not prev and notify_on_initial) or (
+                bool(prev) and (prev_status != new_status or (new_arn and new_arn != prev_arn))
+            )
+            if should_notify:
+                rid = str(snapshot.get("refund_id") or "")
+                already_sent = (await self.db.execute(
+                    text("""
+                        SELECT 1 FROM outbox_events
+                        WHERE type IN ('order.refund_status', 'order.refunded')
+                          AND payload->>'order_id' = :oid
+                          AND upper(COALESCE(payload->>'refund_status', '')) = :rst
+                          AND (:rid = '' OR payload->>'refund_id' = :rid)
+                        LIMIT 1
+                    """),
+                    {"oid": str(order.id), "rst": new_status, "rid": rid},
+                )).first()
+                if not already_sent:
+                    self.db.add(OutboxEvent(
+                        tenant_id=order.business_id,
+                        type="order.refund_status",
+                        payload={
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "user_id": str(order.user_id),
+                            "refund_amount": int(snapshot.get("refund_amount") or payment.amount),
+                            "refund_id": snapshot.get("refund_id"),
+                            "cf_refund_id": snapshot.get("cf_refund_id"),
+                            "refund_status": new_status,
+                            "status_description": snapshot.get("status_description"),
+                            "refund_arn": snapshot.get("refund_arn"),
+                            "refund_mode": snapshot.get("refund_mode"),
+                            "refund_speed": snapshot.get("refund_speed"),
+                            "reason": snapshot.get("refund_note"),
+                            "created_at": snapshot.get("created_at"),
+                            "processed_at": snapshot.get("processed_at"),
+                            "estimated_by": snapshot.get("estimated_by"),
+                            "provider": snapshot.get("provider") or "cashfree",
+                        },
+                    ))
+
+        await self.db.commit()
+        return snapshot
+
+    async def sync_payment_refund_status(
+        self,
+        payment_id: str,
+        *,
+        emit_notification: bool = True,
+        notify_on_initial: bool = True,
+        throttled: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Poll Cashfree GET /orders/{id}/refunds and update local refund tracking."""
+        payment = await self.repository.get_by_id(payment_id)
+        if not payment or not payment.provider or payment.provider.value.lower() != "cashfree":
+            return (payment.metadata_info or {}).get("refund") if payment else None
+
+        meta = dict(payment.metadata_info or {})
+        existing = meta.get("refund") if isinstance(meta.get("refund"), dict) else None
+        if throttled and existing and (existing.get("refund_status") or "").upper() in ("SUCCESS", "FAILED", "CANCELLED"):
+            return existing
+
+        if throttled:
+            try:
+                from core.redis import redis_manager
+                if redis_manager.client:
+                    acquired = await redis_manager.client.set(
+                        f"refund:sync:{payment.id}", "1", nx=True, ex=120
+                    )
+                    if not acquired and existing:
+                        return existing
+            except Exception:
+                pass
+
+        cf_order_id = payment.provider_order_id or f"cf_{str(payment.order_id).replace('-', '_')}"
+        provider = get_provider("cashfree")
+        refunds = await provider.fetch_refunds(cf_order_id)
+        if not refunds:
+            return existing
+
+        # Prefer matching stored refund_id / event refund_id, else latest entry
+        target_rid = (existing or {}).get("refund_id")
+        if not target_rid:
+            ev_rid = (await self.db.execute(
+                text(
+                    "SELECT payload->>'provider_refund_id' FROM payment_events "
+                    "WHERE payment_id = :pid AND event_type = 'payment_refunded' "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"pid": str(payment.id)},
+            )).scalar()
+            target_rid = ev_rid
+
+        chosen = None
+        if target_rid:
+            chosen = next((r for r in refunds if str(r.get("refund_id")) == str(target_rid)), None)
+        if chosen is None:
+            refunds_sorted = sorted(refunds, key=lambda r: str(r.get("created_at") or ""), reverse=True)
+            chosen = refunds_sorted[0]
+
+        snapshot = _normalize_refund_snapshot(
+            chosen,
+            provider_name="cashfree",
+            fallback_amount_paise=payment.amount,
+            fallback_refund_id=target_rid,
+        )
+        return await self._apply_refund_snapshot(
+            payment,
+            snapshot,
+            source="cashfree_refunds_api",
+            emit_notification=emit_notification,
+            notify_on_initial=notify_on_initial,
+        )
+
+    async def sync_order_refund_status(
+        self,
+        order_id: str,
+        *,
+        throttled: bool = True,
+        emit_notification: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """Find the latest refunded/captured Cashfree payment for an order and sync refund state."""
+        res = await self.db.execute(
+            text(
+                "SELECT id FROM payments "
+                "WHERE order_id = :oid AND provider = 'CASHFREE' AND status IN ('REFUNDED', 'SUCCESS') "
+                "ORDER BY CASE WHEN status = 'REFUNDED' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+            ),
+            {"oid": str(order_id)},
+        )
+        pid = res.scalar()
+        if not pid:
+            return None
+        return await self.sync_payment_refund_status(
+            str(pid),
+            emit_notification=emit_notification,
+            notify_on_initial=True,
+            throttled=throttled,
+        )
+
+    async def _webhook_refund_status(self, entity: dict) -> dict:
+        refund_entity = entity.get("refund") or {}
+        if not refund_entity:
+            return {"ignored": True}
+        payment = await self._find_payment_by_entity(entity)
+        if not payment:
+            provider_order_id = refund_entity.get("order_id")
+            cf_payment_id = str(refund_entity.get("cf_payment_id") or "")
+            if cf_payment_id:
+                row = (await self.db.execute(
+                    text("SELECT id FROM payments WHERE provider_payment_id = :ppid LIMIT 1"),
+                    {"ppid": cf_payment_id},
+                )).first()
+                if row:
+                    payment = await self.repository.get_by_id(row[0])
+            if not payment and provider_order_id:
+                row = (await self.db.execute(
+                    text("SELECT id FROM payments WHERE provider_order_id = :poid ORDER BY created_at DESC LIMIT 1"),
+                    {"poid": str(provider_order_id)},
+                )).first()
+                if row:
+                    payment = await self.repository.get_by_id(row[0])
+        if not payment:
+            return {"payment_not_found": True}
+
+        snapshot = _normalize_refund_snapshot(
+            refund_entity,
+            provider_name="cashfree",
+            fallback_amount_paise=payment.amount,
+        )
+        await self._apply_refund_snapshot(
+            payment,
+            snapshot,
+            source="cashfree_refund_webhook",
+            emit_notification=True,
+            notify_on_initial=True,
+        )
+        return {"refund_synced": snapshot.get("refund_status")}
+
+    # ------------------------------------------------------------------ #
     # Webhook (source of truth)                                           #
     # ------------------------------------------------------------------ #
 
@@ -1182,8 +1561,14 @@ class PaymentService:
         # never permanently poisons Cashfree retries for 7 days.
         import hashlib
         pay_entity = entity.get("payment") or {}
+        refund_entity = entity.get("refund") or {}
         payment_id = str(pay_entity.get("cf_payment_id") or "")
-        dedup_id = f"{event_name}_{payment_id}" if payment_id else hashlib.sha256(raw_payload).hexdigest()
+        if refund_entity:
+            r_id = str(refund_entity.get("refund_id") or refund_entity.get("cf_refund_id") or "")
+            r_status = str(refund_entity.get("refund_status") or "").upper()
+            dedup_id = f"{event_name}_{r_id}_{r_status}" if r_id else hashlib.sha256(raw_payload).hexdigest()
+        else:
+            dedup_id = f"{event_name}_{payment_id}" if payment_id else hashlib.sha256(raw_payload).hexdigest()
 
         from core.redis import redis_manager
         dedup_key = f"webhook:seen:{dedup_id}"
@@ -1199,8 +1584,8 @@ class PaymentService:
                 handled = await self._webhook_payment_failed(entity)
             elif event_name == "PAYMENT_USER_DROPPED_WEBHOOK":
                 handled = await self._webhook_payment_user_dropped(entity)
-            elif event_name in ("REFUND_PROCESSED_WEBHOOK",):
-                handled = {"refund": True}
+            elif event_name in ("REFUND_STATUS_WEBHOOK", "REFUND_PROCESSED_WEBHOOK"):
+                handled = await self._webhook_refund_status(entity)
             else:
                 handled = {"ignored": True}
 

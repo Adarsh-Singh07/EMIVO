@@ -95,6 +95,23 @@ interface Order {
  created_at: string;
 }
 
+interface RefundMetadata {
+ refund_id?: string | null;
+ cf_refund_id?: string | null;
+ refund_status?: string | null;
+ status_description?: string | null;
+ refund_arn?: string | null;
+ refund_mode?: string | null;
+ refund_speed?: string | null;
+ refund_note?: string | null;
+ refund_amount?: number | null;
+ created_at?: string | null;
+ processed_at?: string | null;
+ estimated_by?: string | null;
+ provider?: string | null;
+ last_synced_at?: string | null;
+}
+
 interface Payment {
  id: string;
  order_id: string;
@@ -103,7 +120,7 @@ interface Payment {
  status: string;
  provider: string;
  provider_payment_id?: string | null; // gateway payment id (easepayid)
- metadata_info?: { txnid?: string } | null;
+ metadata_info?: { txnid?: string; refund?: RefundMetadata | null } | null;
  created_at: string;
  updated_at: string;
 }
@@ -287,6 +304,19 @@ export default function OrderDetailPage() {
  await load();
  } catch (err) {
  toast.error(err instanceof ApiError ? err.message : "Failed to sync payment with gateway");
+ } finally {
+ setSyncingPayment(false);
+ }
+ };
+
+ const syncRefundStatus = async (paymentId: string) => {
+ setSyncingPayment(true);
+ try {
+ await apiClient.post(`/payments/${paymentId}/sync-refund`, {});
+ toast.success("Refund status synced with gateway");
+ await load();
+ } catch (err) {
+ toast.error(err instanceof ApiError ? err.message : "Failed to sync refund status");
  } finally {
  setSyncingPayment(false);
  }
@@ -646,11 +676,28 @@ export default function OrderDetailPage() {
  </p>
  ) : (
  <ul className="divide-y divide-neutral-100">
- {payments.map((p) => (
- <li key={p.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+ {payments.map((p) => {
+ const refundInfo = p.metadata_info?.refund;
+ const isCashfree = p.provider?.toLowerCase() === "cashfree";
+ const isRefunded = p.status?.toUpperCase() === "REFUNDED";
+ const rStatus = (refundInfo?.refund_status || "").toUpperCase();
+ const rBadgeClass =
+ rStatus === "SUCCESS"
+ ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+ : rStatus === "FAILED" || rStatus === "CANCELLED"
+ ? "border-red-200 bg-red-50 text-red-700"
+ : "border-amber-200 bg-amber-50 text-amber-800";
+ return (
+ <li key={p.id} className="px-5 py-3.5 space-y-2.5">
+ <div className="flex flex-wrap items-center justify-between gap-3">
  <div className="flex flex-wrap items-center gap-3">
  <span className="font-semibold text-neutral-900">{formatINR(p.amount)}</span>
  <PaymentStatusBadge status={p.status} />
+ {refundInfo?.refund_status && (
+ <span className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${rBadgeClass}`}>
+ Refund: {rStatus}
+ </span>
+ )}
  <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-500">
  {p.provider}
  </span>
@@ -670,6 +717,15 @@ export default function OrderDetailPage() {
  <span className="font-mono text-xs text-neutral-400">
  {new Date(p.created_at).toLocaleString("en-IN")}
  </span>
+ {isCashfree && (isRefunded || Boolean(refundInfo)) && (
+ <button
+ onClick={() => syncRefundStatus(p.id)}
+ disabled={syncingPayment || transitioning}
+ className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-700 transition-colors hover:bg-neutral-50 disabled:opacity-50"
+ >
+ <RefreshCw className={`h-3.5 w-3.5 ${syncingPayment ? "animate-spin" : ""}`} /> Sync Refund
+ </button>
+ )}
  {["CAPTURED","SUCCESS"].includes(p.status?.toUpperCase() ||"") && (
  <button
  onClick={() => {
@@ -684,8 +740,32 @@ export default function OrderDetailPage() {
  </button>
  )}
  </div>
+ </div>
+ {refundInfo && (
+ <div className="rounded-md border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-xs text-neutral-700 flex flex-wrap gap-x-5 gap-y-1">
+ {refundInfo.refund_id && (
+ <span>ID: <strong className="font-mono">{refundInfo.refund_id}</strong></span>
+ )}
+ {refundInfo.cf_refund_id && (
+ <span>CF Ref: <strong className="font-mono">{refundInfo.cf_refund_id}</strong></span>
+ )}
+ {refundInfo.status_description && (
+ <span>Gateway note: <strong>{refundInfo.status_description}</strong></span>
+ )}
+ {refundInfo.estimated_by && rStatus !== "SUCCESS" && (
+ <span>Expected by: <strong>{refundInfo.estimated_by}</strong></span>
+ )}
+ {refundInfo.refund_arn && (
+ <span>Bank ARN: <strong className="font-mono">{refundInfo.refund_arn}</strong></span>
+ )}
+ {refundInfo.processed_at && (
+ <span>Processed: <strong>{new Date(refundInfo.processed_at).toLocaleString("en-IN")}</strong></span>
+ )}
+ </div>
+ )}
  </li>
- ))}
+ );
+ })}
  </ul>
  )}
  </section>

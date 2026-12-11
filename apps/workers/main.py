@@ -505,13 +505,53 @@ async def weekly_digest(ctx) -> int:
     return 1
 
 
+async def sync_pending_refunds(ctx: dict) -> int:
+    """Poll Cashfree for all non-terminal refunds so portal status & emails stay live."""
+    from modules.payments.service import PaymentService
+
+    async with _session() as session:
+        rows = (await session.execute(text("""
+            SELECT id FROM payments
+            WHERE provider = 'CASHFREE'
+              AND (
+                status = 'REFUNDED'
+                OR EXISTS (
+                  SELECT 1 FROM payment_events pe
+                  WHERE pe.payment_id = payments.id AND pe.event_type = 'payment_refunded'
+                )
+              )
+              AND COALESCE(upper(metadata_info->'refund'->>'refund_status'), '') NOT IN ('SUCCESS', 'FAILED', 'CANCELLED')
+              AND created_at > now() - interval '30 days'
+            ORDER BY updated_at ASC
+            LIMIT 25
+        """))).scalars().all()
+
+    synced = 0
+    for pid in rows:
+        try:
+            async with _session() as p_session:
+                await PaymentService(p_session).sync_payment_refund_status(
+                    str(pid),
+                    emit_notification=True,
+                    notify_on_initial=True,
+                    throttled=False,
+                )
+                synced += 1
+        except Exception:
+            logger.warning("sync_pending_refunds: failed for payment %s", pid, exc_info=True)
+    if synced:
+        logger.info("sync_pending_refunds: synced %d refund(s)", synced)
+    return synced
+
+
 class WorkerSettings:
     functions = [process_outbox_event, expire_stale_orders, cart_reminders, low_stock_alert,
-                 flash_sale_sync, weekly_digest, email_inbound]
+                 flash_sale_sync, weekly_digest, email_inbound, sync_pending_refunds]
     cron_jobs = [
         cron(poll_outbox, second={0, 10, 20, 30, 40, 50}, run_at_startup=True),  # every 10 seconds
         cron(expire_stale_orders, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),  # every 5 min
         cron(flash_sale_sync, minute={0, 10, 20, 30, 40, 50}),  # every 10 min
+        cron(sync_pending_refunds, minute={2, 12, 22, 32, 42, 52}),  # every 10 min
         cron(cart_reminders, minute=25, second=0),  # every hour at :25
         cron(low_stock_alert, minute=40, second=0),  # every hour at :40
         # Monday 09:00 IST (03:30 UTC). arq weekday: 0 = Monday.

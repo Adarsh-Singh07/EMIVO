@@ -23,6 +23,7 @@ from modules.orders.schemas import (
     OrderStatusUpdate,
     PaginatedOrdersResponse,
     PaginatedOrdersResponseV2,
+    RefundStatusInfo,
 )
 from modules.products.models import ProductStatus
 from modules.products.repository import ProductRepository
@@ -707,34 +708,7 @@ class OrderService:
             page_size=page_size
         )
 
-        # Fetch payment txnid + gateway for all orders in one query
-        if orders:
-            order_ids = [str(o.id) for o in orders]
-            pmt_res = await self.session.execute(
-                text(
-                    "SELECT order_id, metadata_info->>'txnid' AS txnid, provider_payment_id, provider "
-                    "FROM payments WHERE order_id = ANY(:ids) "
-                    "ORDER BY created_at DESC"
-                ),
-                {"ids": order_ids},
-            )
-            # Build lookup: order_id → (txnid, provider_payment_id, provider)
-            payment_map: dict[str, tuple] = {}
-            for row in pmt_res.mappings():
-                oid = str(row["order_id"])
-                if oid not in payment_map:  # keep most recent
-                    payment_map[oid] = (row["txnid"], row["provider_payment_id"], row["provider"])
-        else:
-            payment_map = {}
-
-        items_resp = []
-        for o in orders:
-            resp = OrderResponseV2.model_validate(o)
-            txnid, provider_id, provider = payment_map.get(str(o.id), (None, None, None))
-            resp.payment_txnid = txnid
-            resp.payment_provider_id = provider_id
-            resp.payment_provider = (provider or "").lower() or None
-            items_resp.append(resp)
+        items_resp = await self.enrich_order_responses(orders)
 
         has_next = (page * page_size) < total
         has_prev = page > 1
@@ -747,6 +721,98 @@ class OrderService:
             has_next=has_next,
             has_prev=has_prev
         )
+
+    async def enrich_order_responses(self, orders: Sequence[Order]) -> list[OrderResponseV2]:
+        """Populate payment metadata and live refund tracking snapshot onto OrderResponseV2."""
+        if not orders:
+            return []
+
+        order_ids = [str(o.id) for o in orders]
+        pmt_res = await self.session.execute(
+            text(
+                "SELECT id, order_id, status, metadata_info->>'txnid' AS txnid, "
+                "provider_payment_id, provider, metadata_info->'refund' AS refund_meta "
+                "FROM payments WHERE order_id = ANY(:ids) "
+                "ORDER BY CASE WHEN status = 'REFUNDED' THEN 0 WHEN status = 'SUCCESS' THEN 1 ELSE 2 END, "
+                "created_at DESC"
+            ),
+            {"ids": order_ids},
+        )
+        payment_map: dict[str, dict[str, Any]] = {}
+        missing_refund_pids: list[str] = []
+        for row in pmt_res.mappings():
+            oid = str(row["order_id"])
+            if oid not in payment_map:
+                refund_meta = row["refund_meta"] if isinstance(row["refund_meta"], dict) else None
+                payment_map[oid] = {
+                    "payment_id": str(row["id"]),
+                    "status": row["status"],
+                    "txnid": row["txnid"],
+                    "provider_id": row["provider_payment_id"],
+                    "provider": row["provider"],
+                    "refund_meta": refund_meta,
+                }
+                if refund_meta is None and str(row["status"] or "").upper() == "REFUNDED":
+                    missing_refund_pids.append(str(row["id"]))
+
+        fallback_events: dict[str, dict[str, Any]] = {}
+        if missing_refund_pids:
+            ev_res = await self.session.execute(
+                text(
+                    "SELECT payment_id, payload, created_at FROM payment_events "
+                    "WHERE payment_id = ANY(:pids) AND event_type = 'payment_refunded' "
+                    "ORDER BY created_at DESC"
+                ),
+                {"pids": missing_refund_pids},
+            )
+            for ev in ev_res.mappings():
+                pid = str(ev["payment_id"])
+                if pid not in fallback_events and isinstance(ev["payload"], dict):
+                    fallback_events[pid] = {
+                        "payload": ev["payload"],
+                        "created_at": ev["created_at"].isoformat() if ev["created_at"] else None,
+                    }
+
+        items_resp: list[OrderResponseV2] = []
+        for o in orders:
+            resp = OrderResponseV2.model_validate(o)
+            pinfo = payment_map.get(str(o.id))
+            if pinfo:
+                resp.payment_txnid = pinfo["txnid"]
+                resp.payment_provider_id = pinfo["provider_id"]
+                resp.payment_provider = (pinfo["provider"] or "").lower() or None
+                refund_meta = pinfo["refund_meta"]
+                if not refund_meta and pinfo["payment_id"] in fallback_events:
+                    ev = fallback_events[pinfo["payment_id"]]
+                    pl = ev["payload"]
+                    refund_meta = {
+                        "refund_id": pl.get("provider_refund_id"),
+                        "refund_status": "PENDING",
+                        "status_description": "In Progress",
+                        "refund_note": pl.get("reason"),
+                        "refund_amount": pl.get("refund_amount"),
+                        "created_at": ev["created_at"],
+                        "provider": resp.payment_provider,
+                    }
+                if isinstance(refund_meta, dict) and refund_meta.get("refund_status"):
+                    try:
+                        resp.refund_details = RefundStatusInfo.model_validate(refund_meta)
+                    except Exception:
+                        pass
+            items_resp.append(resp)
+        return items_resp
+
+    async def _maybe_sync_refund_status(self, order: Order) -> None:
+        """Refresh live Cashfree refund details (throttled via Redis) on refunded orders."""
+        if order.status != OrderStatus.REFUNDED:
+            return
+        try:
+            from modules.payments.service import PaymentService
+            await PaymentService(self.session).sync_order_refund_status(
+                str(order.id), throttled=True, emit_notification=True
+            )
+        except Exception:
+            pass
 
     async def get_order(self, order_id: str) -> Order:
         order = await self.repository.get_by_id(order_id)
@@ -897,6 +963,7 @@ class OrderService:
         if not is_staff and str(order.user_id) != str(user.id):
             raise DomainException("Order not found", code="NOT_FOUND", status_code=404)
         await self.apply_payment_window(order)
+        await self._maybe_sync_refund_status(order)
         return order
 
     async def get_order_by_number(self, order_number: str, user: Optional[User] = None, is_staff: bool = False) -> Order:
@@ -913,6 +980,7 @@ class OrderService:
         fetched = await self.repository.get_by_id(order.id)
         order = fetched or order
         await self.apply_payment_window(order)
+        await self._maybe_sync_refund_status(order)
         return order
 
     async def get_order_carrier_tracking(self, order_id: str, user: Optional[User] = None, is_staff: bool = False) -> dict:
