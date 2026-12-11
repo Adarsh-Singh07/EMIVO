@@ -443,7 +443,7 @@ async def test_cashfree_refund_status_webhook_sync_and_template(client, admin, m
             {"coid": cf_order_id, "pid": payment["id"]},
         )
         await s.execute(
-            text("UPDATE orders SET status = 'REFUNDED', payment_status = 'REFUNDED' WHERE id = :oid"),
+            text("UPDATE orders SET status = 'REFUNDED' WHERE id = :oid"),
             {"oid": order["id"]},
         )
         await s.commit()
